@@ -120,6 +120,18 @@ _MAX_DESCENT = 8
 # Segments that hide an archived branch from the active catalogue. Narrow on
 # purpose — «old» and «backup» are ordinary words in a product tree.
 _ARCHIVE_RE = re.compile(r"(?:^|\W)(?:архив|archive[ds]?|deprecated|устаревш)", re.I)
+_STORAGE_LABEL_TOKENS = {
+    "attachment", "attachments", "asset", "assets", "file", "files",
+    "image", "images", "media", "вложение", "вложения", "изображение",
+    "изображения", "файл", "файлы",
+}
+
+
+def _is_storage_label(value: Any) -> bool:
+    tokens = set(
+        re.findall(r"[a-zа-яё0-9]+", str(value or "").casefold(), re.IGNORECASE)
+    )
+    return bool(tokens & _STORAGE_LABEL_TOKENS)
 
 # Sentence end for trimming an annotation. ``\s`` is required so that
 # «т.д.», «v 2.1» and «Fincert.Playground» are not read as sentence ends.
@@ -618,14 +630,44 @@ def top_level_titles(
 def suggested_topics(
     data: dict[str, Any] | None, *, limit: int = 8
 ) -> list[str]:
-    """Useful conversational topics rather than generic container headings."""
+    """Useful conversational topics rather than storage or container headings.
+
+    A suggested topic is a promise that the next dependent turn can be answered.
+    Therefore an empty catalogue page and technical storage branches such as
+    ``attachments`` must never be advertised merely because their name happens
+    to occur near the top of the tree.
+    """
     if limit <= 0:
         return []
     prepared = _prepare(data)
     if prepared is None:
         return []
     generic = {"продукты", "база знаний", "инструменты", "документация"}
-    candidates: list[str] = []
+    annotated = prepared[4]
+    candidates: list[_Node] = []
+
+    def useful(node: _Node) -> bool:
+        key = _section_key(node.name)
+        if not key or key in generic or _is_storage_label(node.name):
+            return False
+        # An annotation or a non-empty own page is evidence that a follow-up
+        # such as «общее назначение» has something to retrieve. Children alone
+        # prove only that a folder exists and are not enough to promise a topic.
+        return bool(
+            node.summary
+            or (node.is_document and not _is_empty(node, annotated))
+        )
+
+    def content_order(node: _Node) -> tuple[int, int, int, str]:
+        # Prefer explicitly described products and substantial sections over an
+        # arbitrary alphabetically-first leaf page.
+        return (
+            0 if node.summary else 1,
+            0 if node.children else 1,
+            -node.subtree_documents,
+            node.name.casefold(),
+        )
+
     def root_order(node: _Node) -> tuple[int, str]:
         key = _section_key(node.name)
         if key == "продукты":
@@ -638,20 +680,17 @@ def suggested_topics(
 
     for root in sorted(prepared[0], key=root_order):
         if _section_key(root.name) in generic and root.children:
-            candidates.extend(
-                child.name
-                for child in sorted(root.children, key=lambda node: node.name.casefold())
-            )
+            candidates.extend(sorted(root.children, key=content_order))
         else:
-            candidates.append(root.name)
+            candidates.append(root)
     result: list[str] = []
     seen: set[str] = set()
-    for name in candidates:
-        key = _section_key(name)
-        if not key or key in seen:
+    for node in candidates:
+        key = _section_key(node.name)
+        if not useful(node) or key in seen:
             continue
         seen.add(key)
-        result.append(name)
+        result.append(node.name)
         if len(result) >= limit:
             break
     return result
@@ -662,6 +701,140 @@ def _section_key(value: Any) -> str:
     return " ".join(
         re.findall(r"[a-zа-яё0-9]+", str(value or "").casefold(), re.IGNORECASE)
     )
+
+
+def _section_stem_key(value: Any) -> tuple[str, ...]:
+    """Conservative Russian case-folding for catalogue title resolution."""
+    endings = (
+        "иями", "ями", "ами", "ого", "ему", "ому", "ыми", "ими",
+        "иях", "ях", "ах", "ой", "ей", "ам", "ям", "ов", "ев",
+        "ом", "ем", "ы", "и", "а", "я", "у", "ю", "е",
+    )
+    words = _section_key(value).split()
+    result: list[str] = []
+    for word in words:
+        stem = word
+        if re.fullmatch(r"[а-яё]+", word, re.IGNORECASE):
+            for ending in endings:
+                if word.endswith(ending) and len(word) - len(ending) >= 4:
+                    stem = word[: -len(ending)]
+                    break
+        result.append(stem)
+    return tuple(result)
+
+
+def resolve_subject(data: dict[str, Any] | None, subject: str) -> str | None:
+    """Resolve one explicitly named catalogue page/section, or stay ambiguous."""
+    documents = active_documents(data)
+    if not documents:
+        return None
+    exact = _section_key(subject)
+    stemmed = _section_stem_key(subject)
+    if not exact or not stemmed:
+        return None
+    exact_names: set[str] = set()
+    stem_names: set[str] = set()
+
+    def consider(raw: Any) -> None:
+        name = re.sub(
+            r"\.[a-z0-9]{1,8}$", "", str(raw or "").strip(), flags=re.IGNORECASE
+        )
+        if not name:
+            return
+        if _section_key(name) == exact:
+            exact_names.add(name)
+        if _section_stem_key(name) == stemmed:
+            stem_names.add(name)
+
+    # Use the raw catalogue paths rather than the rendered tree: corridor
+    # folding intentionally hides single-child levels, but those hidden levels
+    # are still valid explicit topics a user may name.
+    for document in documents:
+        for segment in _segments(str(document.get("path") or "")):
+            consider(segment)
+        consider(document.get("title"))
+    names = exact_names or stem_names
+    return next(iter(names)) if len(names) == 1 else None
+
+
+_NON_SUBJECT_LABELS = {
+    "base knowledge", "documentation", "home", "index", "readme",
+    "attachments", "assets", "files", "images", "media",
+    "база знаний", "главная", "документация", "инструкция", "инструкции",
+    "конфигурация", "настройка", "обзор", "описание", "примеры",
+    "продукты", "файлы", "вложения", "изображения",
+}
+
+
+def subject_in_text(data: dict[str, Any] | None, text: str) -> str | None:
+    """Resolve one unambiguous catalogue title explicitly present in a query.
+
+    Every path segment is considered, not a code-owned product list. Nested
+    names win over their parent (``Fincert Enricher`` over ``Fincert``), while
+    two unrelated names make the result ambiguous instead of choosing one.
+    """
+    documents = active_documents(data)
+    query_tokens = _section_stem_key(text)
+    if not documents or not query_tokens:
+        return None
+    labels: dict[tuple[str, ...], set[str]] = {}
+    path_segments = [
+        _segments(str(document.get("path") or "")) for document in documents
+    ]
+    common_prefix: list[str] = []
+    for parts in zip(*path_segments):
+        keys = {_section_key(part) for part in parts}
+        if len(keys) != 1:
+            break
+        common_prefix.append(parts[0])
+    corridor_keys = {_section_key(part) for part in common_prefix}
+
+    def add(raw: Any) -> None:
+        name = re.sub(
+            r"\.[a-z0-9]{1,8}$", "", str(raw or "").strip(), flags=re.IGNORECASE
+        )
+        key = _section_key(name)
+        stems = _section_stem_key(name)
+        if (
+            not name
+            or key in _NON_SUBJECT_LABELS
+            or _is_storage_label(name)
+            or key in corridor_keys
+            or not stems
+            or len("".join(stems)) < 5
+        ):
+            return
+        labels.setdefault(stems, set()).add(name)
+
+    for document in documents:
+        for segment in _segments(str(document.get("path") or "")):
+            add(segment)
+        add(document.get("title"))
+
+    matches: list[tuple[int, int, tuple[str, ...], str]] = []
+    for stems, names in labels.items():
+        if len(names) != 1 or len(stems) > len(query_tokens):
+            continue
+        for start in range(len(query_tokens) - len(stems) + 1):
+            if tuple(query_tokens[start : start + len(stems)]) == stems:
+                matches.append((start, start + len(stems), stems, next(iter(names))))
+    if not matches:
+        return None
+
+    # A child name naturally contains its parent. Remove only contained spans;
+    # distinct spans mean the user named several objects and must stay ambiguous.
+    maximal = [
+        item
+        for item in matches
+        if not any(
+            other[0] <= item[0]
+            and other[1] >= item[1]
+            and (other[1] - other[0]) > (item[1] - item[0])
+            for other in matches
+        )
+    ]
+    resolved_names = {name for _start, _end, _stems, name in maximal}
+    return next(iter(resolved_names)) if len(resolved_names) == 1 else None
 
 
 def find_section(
@@ -863,3 +1036,33 @@ async def top_level_topics(
     except Exception:  # noqa: BLE001 — a greeting must remain available
         log.exception("не удалось получить направления базы знаний")
         return []
+
+
+async def catalogue_subject(
+    subject: str,
+    cv: dict[str, Any] | None = None,
+) -> str | None:
+    """Validate an explicit topic name against the live catalogue."""
+    data = await catalog.payload(cv)
+    if data is None:
+        return None
+    try:
+        return resolve_subject(data, subject)
+    except Exception:  # noqa: BLE001 — topic validation must fail closed
+        log.exception("не удалось проверить тему по каталогу")
+        return None
+
+
+async def catalogue_subject_in_text(
+    text: str,
+    cv: dict[str, Any] | None = None,
+) -> str | None:
+    """One explicit live-catalogue topic mentioned anywhere in the question."""
+    data = await catalog.payload(cv)
+    if data is None:
+        return None
+    try:
+        return subject_in_text(data, text)
+    except Exception:  # noqa: BLE001 — ambiguity/failure must preserve old routing
+        log.exception("не удалось определить явно названную тему")
+        return None

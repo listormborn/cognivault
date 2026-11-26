@@ -785,6 +785,16 @@ def test_feature_container_boundary_is_not_any_technical_mention(question, expec
     assert rag_pipeline.feature_container_subject(question) == expected
 
 
+def test_feature_container_candidate_is_not_limited_to_known_products():
+    assert (
+        rag_pipeline.feature_container_candidate(
+            "Есть ли алертинг в Каталоге моделей?"
+        )
+        == "Каталоге моделей"
+    )
+    assert rag_pipeline.feature_container_candidate("Как настроить алертинг?") is None
+
+
 def test_multiple_product_names_do_not_choose_one_active_subject():
     assert (
         rag_pipeline.transliterated_technical_subject(
@@ -2054,6 +2064,132 @@ def test_fincert_monitoring_question_keeps_product_boundary(
     assert ctx.sources[0]["depth"] == "chunk"
 
 
+def test_explicit_product_switch_overrides_a_narrower_active_tool(monkeypatch):
+    fincert = _frag(
+        1,
+        text="Для Fincert описан бизнес-мониторинг обработки запросов.",
+    )
+    fincert.update(
+        path="Продукты/Fincert/Инструкция для бизнес-мониторинга Fincert.md",
+        title="Инструкция для бизнес-мониторинга Fincert",
+    )
+    enricher = _frag(2, text="Fincert Enricher выполняет обогащение сообщений.")
+    enricher.update(
+        path="Продукты/Fincert/Fincert Enricher.md",
+        title="Fincert Enricher",
+    )
+    seen = _install_retrieval(monkeypatch, [enricher, fincert])
+    _install_complete_json(
+        monkeypatch,
+        lambda prompt: {
+            "intent": "kb_question",
+            "standalone_question": "Есть ли мониторинг в Fincert?",
+            "uses_history": False,
+            "context_subject": "Fincert",
+        }
+        if _is_condense(prompt)
+        else {"grades": [{"id": 1, "score": 5}]},
+    )
+
+    ctx = _build(
+        "Есть ли мониторинг в Финцерте?",
+        [
+            {"role": "user", "content": "Что такое Fincert Enricher?"},
+            {"role": "assistant", "content": "Это инструмент обогащения."},
+        ],
+        active_context={"subject": "Fincert Enricher"},
+    )
+
+    assert seen[0][0] == "Есть ли мониторинг в Fincert?"
+    assert ctx.context_subject == "Fincert"
+    assert [source["path"] for source in ctx.sources] == [fincert["path"]]
+
+
+def test_any_catalogue_section_can_override_an_unrelated_active_topic(monkeypatch):
+    catalogue_hit = _frag(
+        1,
+        text="В Каталоге моделей предусмотрен алертинг по состоянию модели.",
+    )
+    catalogue_hit.update(
+        path="Продукты/Каталог моделей/Алертинг.md",
+        title="Алертинг в Каталоге моделей",
+    )
+    old_topic = _frag(2, text="YAFCA использует собственную конфигурацию.")
+    old_topic.update(path="Продукты/YAFCA/Настройка.md", title="YAFCA")
+    seen = _install_retrieval(monkeypatch, [old_topic, catalogue_hit])
+
+    async def catalogue_subject(subject, cv=None):
+        assert subject == "Каталоге моделей"
+        return "Каталог моделей"
+
+    monkeypatch.setattr(rag.corpus_tree, "catalogue_subject", catalogue_subject)
+    _install_complete_json(
+        monkeypatch,
+        lambda prompt: {
+            "intent": "kb_question",
+            "standalone_question": "Есть ли алертинг в Каталоге моделей?",
+            "uses_history": False,
+            "context_subject": "Каталог моделей",
+        }
+        if _is_condense(prompt)
+        else {"grades": [{"id": 1, "score": 5}]},
+    )
+
+    ctx = _build(
+        "Есть ли алертинг в Каталоге моделей?",
+        [
+            {"role": "user", "content": "Что такое YAFCA?"},
+            {"role": "assistant", "content": "Это текущая тема."},
+        ],
+        active_context={"subject": "YAFCA"},
+    )
+
+    assert seen[0][0] == "Есть ли алертинг в Каталоге моделей?"
+    assert ctx.context_subject == "Каталог моделей"
+    assert [source["path"] for source in ctx.sources] == [catalogue_hit["path"]]
+
+
+def test_catalogue_topic_switch_works_for_any_self_contained_question(monkeypatch):
+    catalogue_hit = _frag(1, text="Каталог моделей настраивается через карточку модели.")
+    catalogue_hit.update(
+        path="Продукты/Каталог моделей/Настройка.md",
+        title="Настройка Каталога моделей",
+    )
+    old_topic = _frag(2, text="YAFCA использует YAML-конфигурацию.")
+    old_topic.update(path="Продукты/YAFCA/Настройка.md", title="YAFCA")
+    _install_retrieval(monkeypatch, [old_topic, catalogue_hit])
+
+    async def subject_in_text(text, cv=None):
+        return "Каталог моделей"
+
+    monkeypatch.setattr(
+        rag.corpus_tree, "catalogue_subject_in_text", subject_in_text
+    )
+    _install_complete_json(
+        monkeypatch,
+        lambda prompt: {
+            "intent": "kb_question",
+            "standalone_question": "Как настроить Каталог моделей?",
+            "uses_history": False,
+            "context_subject": "Каталог моделей",
+        }
+        if _is_condense(prompt)
+        else {"grades": [{"id": 1, "score": 5}]},
+    )
+
+    ctx = _build(
+        "Как настроить Каталог моделей?",
+        [
+            {"role": "user", "content": "Что такое YAFCA?"},
+            {"role": "assistant", "content": "Это текущая тема."},
+        ],
+        active_context={"subject": "YAFCA"},
+    )
+
+    assert ctx.context_subject == "Каталог моделей"
+    assert [source["path"] for source in ctx.sources] == [catalogue_hit["path"]]
+
+
 def test_conflicting_feature_paragraph_is_pruned_from_an_accepted_source():
     cleaned = rag_pipeline.prune_conflicting_feature_evidence(
         "Есть ли мониторинг в Fincert?",
@@ -2188,6 +2324,68 @@ def test_definition_accepts_documented_workflow_without_literal_is_a_phrase(
 
     assert ctx.answer_override is None
     assert [source["path"] for source in ctx.sources] == [description["path"]]
+
+
+def test_compound_definition_keeps_supported_part_instead_of_total_refusal(
+    monkeypatch,
+):
+    description = _frag(
+        1,
+        text=(
+            "Связи обрабатывают inc- и snp-версии данных и используют фильтры "
+            "Блума в описанном процессе работы."
+        ),
+    )
+    description.update(
+        path="Продукты/Библиотеки Feature Store/Связи.md",
+        title="Пользовательская инструкция. Связи",
+    )
+    seen = _install_retrieval(monkeypatch, [description])
+    prompts = _install_complete_json(
+        monkeypatch, lambda prompt: {"grades": [{"id": 1, "score": 5}]}
+    )
+    question = "Тогда расскажи, что такое Связи и используется ли там матчинг"
+
+    ctx = _build(question)
+
+    subject, parts = rag_pipeline.compound_question_parts(question)
+    assert subject == "Связи"
+    assert parts == (
+        "Что такое Связи?",
+        "Используется ли в Связи матчинг?",
+    )
+    assert [call[0] for call in seen] == list(parts)
+    assert ctx.context_subject == "Связи"
+    assert ctx.answer_override is None
+    assert [source["path"] for source in ctx.sources] == [description["path"]]
+    assert "вопрос состоит из нескольких самостоятельных частей" in prompts[-1]
+    assert "Отсутствие сведений по одной части не отменяет" in rag.SYSTEM_PROMPT
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Как настроить мониторинг и где проверить его статус?",
+        "Какие поля обязательны, а есть ли готовый пример?",
+        "Есть ли алертинг? Как его отключить?",
+    ],
+)
+def test_multi_part_question_detection_is_not_limited_to_definitions(question):
+    assert rag_pipeline.is_multi_part_question(question) is True
+
+
+def test_single_question_is_not_treated_as_multi_part():
+    assert rag_pipeline.is_multi_part_question("Как настроить мониторинг моделей?") is False
+
+
+def test_multi_part_question_builds_one_scoped_search_per_part():
+    assert rag_pipeline.multi_part_search_queries(
+        "Как настроить мониторинг и где проверить его статус?",
+        "Мониторинг моделей",
+    ) == (
+        "Как настроить мониторинг — Мониторинг моделей",
+        "где проверить его статус — Мониторинг моделей",
+    )
 
 
 def test_undefined_parent_is_presented_as_a_section_not_a_kb_product(monkeypatch):
@@ -2349,6 +2547,48 @@ def test_completeness_followup_without_catalogue_searches_the_active_section(
     assert seen[0][0] == expected
     assert ctx.standalone_question == expected
     assert ctx.context_subject == "Fincert"
+    assert ctx.answer_override is None
+    assert ctx.sources
+
+
+def test_combined_completeness_and_detail_request_expands_previous_question(
+    monkeypatch,
+):
+    hit = _frag(
+        1,
+        text=(
+            "В АРМ DS мониторинг моделей показывает метрики качества и "
+            "позволяет отслеживать состояние моделей."
+        ),
+    )
+    hit.update(path="Продукты/АРМ DS/Мониторинг моделей.md", title="Мониторинг моделей")
+    seen = _install_retrieval(monkeypatch, [hit])
+    _install_complete_json(
+        monkeypatch,
+        lambda prompt: {
+            "intent": "kb_question",
+            "standalone_question": "И всё? Расскажи подробнее",
+            "uses_history": True,
+            "context_subject": "АРМ DS",
+        }
+        if _is_condense(prompt)
+        else {"grades": [{"id": 1, "score": 5}]},
+    )
+
+    ctx = _build(
+        "И всё? Расскажи подробнее",
+        [
+            {"role": "user", "content": "А в АРМ DS есть бизнес-мониторинг?"},
+            {"role": "assistant", "content": "В документации описан мониторинг моделей."},
+        ],
+        active_context={"subject": "АРМ DS"},
+    )
+
+    assert rag_pipeline.is_expansion_followup("И всё? Расскажи подробнее") is True
+    assert seen[0][0] == (
+        "Раскрой подробнее ответ на вопрос: А в АРМ DS есть бизнес-мониторинг?"
+    )
+    assert ctx.context_subject == "АРМ DS"
     assert ctx.answer_override is None
     assert ctx.sources
 
@@ -2579,6 +2819,7 @@ def test_short_suggest_request_proposes_a_real_topic_without_search(
 
     assert ctx.intent == "smalltalk"
     assert ctx.answer_override.startswith("Предлагаю начать с темы «Fincert»")
+    assert ctx.context_subject == "Fincert"
     assert seen == []
 
 
@@ -3494,6 +3735,65 @@ def test_short_example_followup_keeps_only_restored_tool_sources(monkeypatch):
     ]
     assert "Fincert Exporter" in ctx.user_message["content"]
     assert "YAFCA" not in ctx.user_message["content"]
+
+
+def test_other_examples_followup_names_the_active_topic_when_none_are_found(
+    monkeypatch,
+):
+    seen = _install_retrieval(monkeypatch, [])
+    _install_complete_json(
+        monkeypatch,
+        lambda prompt: {
+            "intent": "kb_question",
+            "standalone_question": "Есть ли другие примеры для Fincert Enricher?",
+            "uses_history": True,
+            "context_subject": "Fincert Enricher",
+        },
+    )
+    history = [
+        {"role": "user", "content": "Есть ли готовый пример YAML-конфигурации?"},
+        {
+            "role": "assistant",
+            "content": "Готового YAML-примера для Fincert Enricher не нашлось.",
+        },
+    ]
+
+    ctx = _build(
+        "А другие примеры есть?",
+        history,
+        active_context={"subject": "Fincert Enricher"},
+    )
+
+    assert seen[0][0] == "Есть ли другие примеры для Fincert Enricher?"
+    assert ctx.context_subject == "Fincert Enricher"
+    assert "Для «Fincert Enricher» других готовых примеров" in ctx.answer_override
+    assert ctx.answer_override != rag._NO_ANSWER
+
+
+def test_any_empty_followup_names_its_preserved_topic(monkeypatch):
+    _install_retrieval(monkeypatch, [])
+    _install_complete_json(
+        monkeypatch,
+        lambda prompt: {
+            "intent": "kb_question",
+            "standalone_question": "Где посмотреть статус Каталога моделей?",
+            "uses_history": True,
+            "context_subject": "Каталог моделей",
+        },
+    )
+
+    ctx = _build(
+        "А где посмотреть статус?",
+        [
+            {"role": "user", "content": "Как работает Каталог моделей?"},
+            {"role": "assistant", "content": "Он содержит карточки моделей."},
+        ],
+        active_context={"subject": "Каталог моделей"},
+    )
+
+    assert "По теме «Каталог моделей»" in ctx.answer_override
+    assert "именно на этот вопрос" in ctx.answer_override
+    assert ctx.answer_override != rag._NO_ANSWER
 
 
 def test_resolved_message_followup_searches_only_with_restored_tool(monkeypatch):

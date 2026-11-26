@@ -946,6 +946,58 @@ def test_suggested_topics_expand_generic_catalogue_containers():
     assert topics.index("Fincert") < topics.index("Инструкция по работе с CTL")
 
 
+def test_suggested_topics_exclude_storage_and_empty_pages():
+    payload = _payload(
+        [
+            *_documents(),
+            _doc("attachments.md", summary="Служебное хранилище вложений."),
+            _doc("Продукты/attachments.md", summary="Служебное хранилище."),
+            _doc("Продукты/Confluence attachments.md", summary="Служебное хранилище."),
+            _doc("Продукты/Пустая страница.md", _EMPTY),
+        ]
+    )
+
+    topics = corpus_tree.suggested_topics(payload, limit=50)
+
+    assert "attachments" not in topics
+    assert "Confluence attachments" not in topics
+    assert "Пустая страница" not in topics
+    assert "Fincert" in topics
+
+
+def test_catalogue_subject_resolves_any_real_section_with_russian_inflection():
+    payload = _payload(
+        [
+            *_documents(),
+            _doc("Продукты/Каталог моделей.md", summary="Каталог зарегистрированных моделей."),
+            _doc("Продукты/Каталог моделей/Карточка модели.md"),
+        ]
+    )
+
+    assert corpus_tree.resolve_subject(payload, "Каталоге моделей") == "Каталог моделей"
+    assert corpus_tree.resolve_subject(payload, "случайном разделе") is None
+    assert (
+        corpus_tree.subject_in_text(payload, "Как настроить Каталог моделей?")
+        == "Каталог моделей"
+    )
+
+
+def test_catalogue_subject_in_text_prefers_child_and_rejects_two_topics():
+    payload = _payload(
+        [
+            *_documents(),
+            _doc("Продукты/Fincert/Fincert Enricher.md"),
+            _doc("Продукты/Fincert/Fincert Enricher/Настройка.md"),
+        ]
+    )
+
+    assert (
+        corpus_tree.subject_in_text(payload, "Как настроить Fincert Enricher?")
+        == "Fincert Enricher"
+    )
+    assert corpus_tree.subject_in_text(payload, "Сравни Fincert и АРМ DS") is None
+
+
 # --------------------------------------------------------------------------- #
 # ИЗМЕРЕНИЕ: 56 вопросов класса B не деградируют
 # --------------------------------------------------------------------------- #

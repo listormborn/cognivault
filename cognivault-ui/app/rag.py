@@ -56,6 +56,10 @@ SYSTEM_PROMPT = """Ты — ассистент по базе знаний. От�
   только номера из блока «Источники». Не выдумывай источники и не ставь ссылку
   без номера — «[Источник базы знаний]» и подобное запрещено.
 - Если источники противоречат друг другу — приведи обе версии с указанием источников.
+- Если вопрос состоит из нескольких частей, ответь отдельно на каждую часть,
+  для которой есть подтверждение. Отсутствие сведений по одной части не отменяет
+  ответ на остальные: для неподтверждённой части отдельно и кратко скажи, что
+  соответствующей информации в базе знаний не нашлось.
 - Если в источниках нет НИЧЕГО по вопросу — вежливо скажи: «К сожалению, в базе
   знаний я не нашёл информации, которая позволила бы надёжно ответить на этот
   вопрос. Попробуйте уточнить формулировку или указать название продукта,
@@ -456,8 +460,8 @@ def _question_prompt_answer(topics: list[str]) -> str:
 def _topic_suggestion_answer(topics: list[str]) -> str:
     if topics:
         return (
-            f"Предлагаю начать с темы «{topics[0]}». Что именно хотите узнать: "
-            "общее назначение или порядок работы?"
+            f"Предлагаю начать с темы «{topics[0]}». Могу дать её краткое "
+            "описание или поискать инструкцию по конкретной задаче."
         )
     return (
         "Предлагаю начать с продукта или инструмента, с которым вы сейчас "
@@ -532,6 +536,7 @@ async def _no_answer_for(
     question: str,
     cv: dict[str, Any] | None = None,
     fragments: list[dict[str, Any]] | None = None,
+    context_subject: str | None = None,
 ) -> str:
     subject = rag_pipeline.description_subject(question)
     if rag_pipeline.requests_tool_description(question):
@@ -556,6 +561,12 @@ async def _no_answer_for(
             "недостаточно, чтобы надёжно объяснить его значение. Если уточните "
             "продукт или процесс, в котором оно используется, я попробую поискать точнее."
         )
+    if context_subject:
+        return (
+            f"По теме «{context_subject}» в базе знаний не нашлось информации, "
+            "которая позволила бы надёжно ответить именно на этот вопрос. "
+            "Контекст темы сохранён: можно уточнить нужный аспект или формулировку."
+        )
     return _NO_ANSWER
 
 
@@ -577,6 +588,14 @@ _NO_EXAMPLE_SUBJECT = (
     "Уточните, для какого именно инструмента или сервиса нужен пример. "
     "Без этого я не буду искать по всей базе и объединять материалы разных продуктов."
 )
+
+
+def _no_more_examples(subject: str) -> str:
+    return (
+        f"Для «{subject}» других готовых примеров в найденной документации "
+        "не нашлось. Я сохранил контекст текущей темы и не буду подменять её "
+        "примерами из других продуктов или придумывать недостающие варианты."
+    )
 
 _NO_INVENTED_EXAMPLE = (
     "Я не буду придумывать пример, которого нет в документации. Назовите "
@@ -1372,18 +1391,38 @@ async def _build_auto(
     limit = int(rcfg.get("rerank_candidates", _RERANK_CANDIDATES))
     budget = _compute_budget(rcfg, gcfg, messages)
     topic_opening_subject = rag_pipeline.topic_opening_subject(query)
-    requested_description_subject = rag_pipeline.description_subject(query)
+    compound_question = rag_pipeline.compound_question_parts(query)
+    requested_description_subject = (
+        rag_pipeline.description_subject(query)
+        or (compound_question[0] if compound_question else None)
+    )
     active_subject = rag_pipeline.canonicalize_technical_names(
         (active_context or {}).get("subject")
     ).strip()
     completeness_query: str | None = None
+    expansion_query: str | None = None
+
+    user_turns = [
+        str(message.get("content", "") or "").strip()
+        for message in messages or []
+        if isinstance(message, dict) and message.get("role") == "user"
+    ]
+    if user_turns and user_turns[-1] == query.strip():
+        user_turns.pop()
+    previous_user = user_turns[-1] if user_turns else None
 
     if _ASK_ASSISTANT_TO_SUGGEST_TOPIC.fullmatch(query.strip()):
         topics = await corpus_tree.top_level_topics(cv, limit=6)
+        suggested = topics[0] if topics else None
         return RagContext(
             intent="smalltalk",
             standalone_question=query,
             answer_override=_topic_suggestion_answer(topics),
+            # The assistant chose this topic, so it must become the canonical
+            # context just like a topic chosen explicitly by the user. Without
+            # this, «общее назначение» was searched across the whole vault and
+            # could immediately contradict the assistant's own suggestion.
+            context_subject=suggested,
         )
 
     # Conversational hand-off after «нужна помощь».  A bare «задай» is an
@@ -1447,14 +1486,6 @@ async def _build_auto(
         query, has_history=rag_pipeline.has_history(messages, query)
     )
     if meta_kind is None and messages:
-        user_turns = [
-            str(message.get("content", "") or "").strip()
-            for message in messages
-            if message.get("role") == "user"
-        ]
-        if user_turns and user_turns[-1] == query.strip():
-            user_turns.pop()
-        previous_user = user_turns[-1] if user_turns else None
         meta_kind = corpus_scope.match_meta_followup(query, previous_user)
     if meta_kind:
         meta = await _build_meta(query, meta_kind, rcfg, cv, prompts)
@@ -1464,7 +1495,13 @@ async def _build_auto(
     # «И всё?» after a section answer is a structural question, not a search
     # query. Answering it from the catalogue avoids both literal retrieval of
     # the phrase and another generic "nothing found" refusal.
-    if active_subject and rag_pipeline.is_completeness_followup(query):
+    if (
+        active_subject
+        and previous_user
+        and rag_pipeline.is_expansion_followup(query)
+    ):
+        expansion_query = f"Раскрой подробнее ответ на вопрос: {previous_user}"
+    elif active_subject and rag_pipeline.is_completeness_followup(query):
         inventory = await corpus_tree.section_inventory(active_subject, cv)
         if inventory:
             return RagContext(
@@ -1487,11 +1524,30 @@ async def _build_auto(
     hidden: dict[str, Any] = {"condense": condense_report, "grader": None}
     intent = condensed.intent
     feature_container = rag_pipeline.feature_container_subject(query)
-    explicit_subject = (
-        rag_pipeline.transliterated_technical_subject(query)
-        or feature_container
+    feature_candidate = rag_pipeline.feature_container_candidate(query)
+    if not feature_container and feature_candidate:
+        # Known aliases are fast-pathed above; every other explicitly named
+        # container must exist in the live catalogue before it may replace the
+        # active topic. This generalises topic switching without trusting an
+        # arbitrary noun phrase from the user.
+        feature_container = await corpus_tree.catalogue_subject(
+            feature_candidate, cv
+        )
+    catalogue_explicit_subject = await corpus_tree.catalogue_subject_in_text(
+        rag_pipeline.canonicalize_technical_names(query), cv
     )
-    if completeness_query:
+    explicit_subject = (
+        rag_pipeline.explicit_technical_subject(query)
+        or feature_container
+        or catalogue_explicit_subject
+    )
+    if expansion_query:
+        intent = "kb_question"
+        rq = expansion_query
+        scope = corpus_scope.DEFAULT_SCOPE
+        shape = rag_pipeline.DEFAULT_SHAPE
+        context_subject = active_subject
+    elif completeness_query:
         intent = "kb_question"
         rq = completeness_query
         scope = corpus_scope.DEFAULT_SCOPE
@@ -1524,8 +1580,16 @@ async def _build_auto(
         context_subject = (
             explicit_subject or requested_description_subject or condensed.subject
         )
+    named_new_subject = explicit_subject or requested_description_subject
     dependent_on_active = bool(
-        active_subject and rag_pipeline.needs_history_resolution(query)
+        active_subject
+        and rag_pipeline.needs_history_resolution(query)
+        and not (
+            named_new_subject
+            and not rag_pipeline.context_subjects_overlap(
+                active_subject, named_new_subject
+            )
+        )
     )
     if dependent_on_active:
         # The persisted topic is server-derived from the preceding successful
@@ -1569,6 +1633,20 @@ async def _build_auto(
     if raw_example_request and not rag_pipeline.requests_example(rq):
         answer_query = f"{rq}\nТребование исходного вопроса: {query}"
     definition_request = rag_pipeline.requests_tool_description(answer_query)
+
+    async def no_evidence_answer(
+        available: list[dict[str, Any]] | None = None,
+    ) -> str:
+        if exact_example:
+            return _NO_EXACT_EXAMPLE
+        if example_request and context_subject:
+            return _no_more_examples(context_subject)
+        return await _no_answer_for(
+            answer_query,
+            cv,
+            available,
+            context_subject=context_subject,
+        )
 
     if example_request and not rag_pipeline.example_subject_terms(rq):
         return RagContext(
@@ -1644,21 +1722,30 @@ async def _build_auto(
     # The product exposes only active knowledge. Keep the explicit flag in the
     # backend request so older deployments apply the archive filter too.
     include_archived = False
-    try:
+    search_queries = rag_pipeline.multi_part_search_queries(
+        answer_query, context_subject
+    )
+    raw_results: list[dict[str, Any]] = []
+    retrieval_failures = 0
+    for search_query in search_queries:
         try:
-            raw = await cognivault.hybrid_search(
-                rq,
-                limit,
-                cv=cv,
-                group_by_section=True,
-                section_max_chars=section_max_chars,
-                include_archived=include_archived,
-            )
-        except Exception:  # noqa: BLE001 — hybrid missing/404 => semantic fallback
-            raw = await cognivault.semantic_search(
-                rq, limit, cv=cv, include_archived=include_archived
-            )
-    except Exception:  # noqa: BLE001 — any retrieval failure => graceful fallback
+            try:
+                raw = await cognivault.hybrid_search(
+                    search_query,
+                    limit,
+                    cv=cv,
+                    group_by_section=True,
+                    section_max_chars=section_max_chars,
+                    include_archived=include_archived,
+                )
+            except Exception:  # noqa: BLE001 — hybrid missing/404 => semantic fallback
+                raw = await cognivault.semantic_search(
+                    search_query, limit, cv=cv, include_archived=include_archived
+                )
+            raw_results.extend(raw.get("results") or [])
+        except Exception:  # noqa: BLE001 — one part may still retrieve successfully
+            retrieval_failures += 1
+    if retrieval_failures == len(search_queries):
         return RagContext(
             notice=_RETRIEVAL_UNAVAILABLE,
             intent=intent,
@@ -1668,7 +1755,22 @@ async def _build_auto(
             hidden_calls=hidden,
         )
 
-    fragments = _norm_semantic(raw.get("results") or [])
+    # The same section commonly answers two clauses. Keep its best-ranked copy
+    # instead of spending grader/context slots on duplicates from both searches.
+    deduped_results: list[dict[str, Any]] = []
+    seen_results: set[tuple[str, Any, str]] = set()
+    for result in raw_results:
+        key = (
+            str(result.get("path") or ""),
+            result.get("chunk_index"),
+            str(result.get("text") or result.get("section_text") or ""),
+        )
+        if key in seen_results:
+            continue
+        seen_results.add(key)
+        deduped_results.append(result)
+
+    fragments = _norm_semantic(deduped_results)
     fragments = [
         f for f in fragments if _passes_min_score(f.get("score"), min_score)
     ]
@@ -1678,11 +1780,7 @@ async def _build_auto(
         # отвечает из параметрической памяти и такой ответ внешне неотличим от
         # нормального RAG-ответа.
         return RagContext(
-            answer_override=(
-                _NO_EXACT_EXAMPLE
-                if exact_example
-                else await _no_answer_for(answer_query, cv)
-            ),
+            answer_override=await no_evidence_answer(),
             intent=intent,
             standalone_question=rq,
             context_subject=context_subject,
@@ -1721,11 +1819,7 @@ async def _build_auto(
                 intent=intent,
                 standalone_question=rq,
                 context_subject=context_subject,
-                answer_override=(
-                    _NO_EXACT_EXAMPLE
-                    if exact_example
-                    else await _no_answer_for(answer_query, cv)
-                ),
+                answer_override=await no_evidence_answer(),
                 scope=scope,
                 hidden_calls=hidden,
             )
@@ -1798,13 +1892,7 @@ async def _build_auto(
             context_subject=context_subject,
             candidates=candidates,
             grades=grades_meta,
-            answer_override=(
-                _NO_EXACT_EXAMPLE
-                if exact_example
-                else await _no_answer_for(
-                    answer_query, cv, definition_candidates
-                )
-            ),
+            answer_override=await no_evidence_answer(definition_candidates),
             scope=scope,
             hidden_calls=hidden,
         )
@@ -1859,11 +1947,7 @@ async def _build_auto(
                 context_subject=context_subject,
                 candidates=candidates,
                 grades=grades_meta,
-                answer_override=(
-                    _NO_EXACT_EXAMPLE
-                    if exact_example
-                    else await _no_answer_for(answer_query, cv)
-                ),
+                answer_override=await no_evidence_answer(),
                 scope=scope,
                 hidden_calls=hidden,
             )

@@ -593,7 +593,17 @@ def _grade_prompt(question: str, fragments: list[dict[str, Any]]) -> str:
         f"Фрагменты:\n{listing}\n"
     )
     strict = ""
-    if requires_exact_example(question):
+    if is_multi_part_question(question):
+        strict = """
+
+ОСОБЫЙ РЕЖИМ: вопрос состоит из нескольких самостоятельных частей.
+- Оценивай фрагмент по той части, которую он реально помогает раскрыть.
+- Фрагмент с полноценным ответом хотя бы на одну часть оцени на 4–5, даже если
+  другая часть в нём не описана.
+- Не считай отсутствие ответа на вторую часть причиной отбросить полезный ответ
+  на первую. Не приписывай фрагменту сведения, которых в нём нет.
+"""
+    elif requires_exact_example(question):
         strict = """
 
 ОСОБЫЙ РЕЖИМ: пользователь просит готовый технический пример.
@@ -1202,6 +1212,33 @@ def is_completeness_followup(question: str) -> bool:
     return bool(text and _COMPLETENESS_FOLLOWUP.fullmatch(text))
 
 
+def is_expansion_followup(question: str) -> bool:
+    """Whether one turn combines dialogue controls asking for more detail.
+
+    Users naturally write two short acts in one message (``И всё? Расскажи
+    подробнее``). Neither anchored matcher accepts the whole string, although
+    every clause depends on the preceding answer. Treat the chain as one
+    expansion only when all clauses are known dialogue controls.
+    """
+    text = " ".join(str(question or "").strip().split())
+    clauses = [part.strip() for part in re.split(r"[?!.]+", text) if part.strip()]
+    if not clauses:
+        return False
+    recognised = [
+        bool(
+            _EXPANSION_FOLLOWUP.fullmatch(clause)
+            or _COMPLETENESS_FOLLOWUP.fullmatch(clause)
+        )
+        for clause in clauses
+    ]
+    explicitly_expands = any(
+        bool(_EXPANSION_FOLLOWUP.fullmatch(clause))
+        and not bool(_COMPLETENESS_FOLLOWUP.fullmatch(clause))
+        for clause in clauses
+    )
+    return all(recognised) and (explicitly_expands or len(clauses) > 1)
+
+
 def _is_dialogue_control_followup(question: str) -> bool:
     """Whether a turn needs a preceding offer, question, or answer."""
     text = " ".join(str(question or "").strip().split())
@@ -1263,7 +1300,7 @@ def _needs_history_resolution(question: str) -> bool:
     text = " ".join(str(question or "").strip().split())
     if not text:
         return False
-    if _EXPANSION_FOLLOWUP.fullmatch(text):
+    if _EXPANSION_FOLLOWUP.fullmatch(text) or is_expansion_followup(text):
         return True
     if _COMPLETENESS_FOLLOWUP.fullmatch(text):
         return True
@@ -1341,6 +1378,29 @@ _DESCRIPTION_GENERIC_SUBJECT = re.compile(
     r"^(?:это|он|она|они|инструмент\w*|продукт\w*|сервис\w*|систем\w*)$",
     re.IGNORECASE,
 )
+_COMPOUND_DESCRIPTION = re.compile(
+    r"^\s*(?:(?:тогда|а|и)\s+)?"
+    r"(?:(?:расскажи|расскажите)\s*,?\s*)?"
+    r"что\s+такое\s+(?P<subject>.+?)\s+(?:,?\s*(?:и|а)\s+)"
+    r"(?P<rest>(?:(?:есть|имеется|используется|применяется|нужен|нужна|нужно|"
+    r"можно)\s+ли\b|(?:как|где|когда|зачем|почему|какие|какой|какая)\b).+?)"
+    r"[?!.]*\s*$",
+    re.IGNORECASE,
+)
+_MULTI_PART_QUESTION = re.compile(
+    r"(?:\?|;|,\s*(?:и|а|а\s+также)|\s+(?:и|а|а\s+также)\s+)\s*"
+    r"(?:(?:есть|имеется|используется|применяется|нужен|нужна|нужно|можно|"
+    r"поддерживается)\s+ли\b|(?:как|где|когда|зачем|почему|что|какие|какой|какая)\b)",
+    re.IGNORECASE,
+)
+_MULTI_PART_SEPARATOR = re.compile(
+    r"(?:[?;]+\s*|,\s*(?:и|а|а\s+также)\s+|"
+    r"\s+(?:и|а|а\s+также)\s+)"
+    r"(?=(?:(?:есть|имеется|используется|применяется|нужен|нужна|нужно|"
+    r"можно|поддерживается)\s+ли\b|"
+    r"(?:как|где|когда|зачем|почему|что|какие|какой|какая)\b))",
+    re.IGNORECASE,
+)
 
 
 def _description_match(question: str) -> re.Match[str] | None:
@@ -1374,6 +1434,80 @@ def description_subject(question: str) -> str | None:
     ):
         return None
     return subject
+
+
+def compound_question_parts(
+    question: str,
+) -> tuple[str, tuple[str, str]] | None:
+    """Split ``what is X + dependent question`` without losing either part."""
+    text = " ".join(canonicalize_technical_names(question).strip().split())
+    match = _COMPOUND_DESCRIPTION.fullmatch(text)
+    if not match:
+        return None
+    subject = match.group("subject").strip(" \t«»\"'`“”„.,!?;:-—–")
+    subject = " ".join(subject.split())
+    if (
+        not subject
+        or _DESCRIPTION_GENERIC_SUBJECT.fullmatch(subject)
+        or len(subject) > 120
+        or len(subject.split()) > 10
+    ):
+        return None
+    rest = match.group("rest").strip(" \t.,!?;:-—–")
+    replaced = re.sub(r"\bтам\b", f"в {subject}", rest, flags=re.IGNORECASE)
+    replaced = re.sub(
+        r"\bв\s+(?:н[её]м|ней)\b", f"в {subject}", replaced, flags=re.IGNORECASE
+    )
+    replaced = re.sub(
+        r"\bу\s+(?:него|не[её])\b", f"у {subject}", replaced, flags=re.IGNORECASE
+    )
+    if replaced == rest and not text_mentions_context_subject(replaced, subject):
+        replaced = f"{replaced} для {subject}"
+    second = replaced[:1].upper() + replaced[1:] + "?"
+    return subject, (f"Что такое {subject}?", second)
+
+
+def is_multi_part_question(question: str) -> bool:
+    """Whether the user asks two independently answerable things in one turn."""
+    text = " ".join(str(question or "").strip().split())
+    return bool(compound_question_parts(text) or _MULTI_PART_QUESTION.search(text))
+
+
+def multi_part_search_queries(
+    question: str,
+    context_subject: str | None = None,
+) -> tuple[str, ...]:
+    """Independent retrieval queries for a multi-part turn.
+
+    The answer remains one response, but each part gets a chance to retrieve its
+    own evidence. Elliptic second clauses inherit only the already validated
+    active/catalogue subject.
+    """
+    text = " ".join(str(question or "").strip().split())
+    compound = compound_question_parts(text)
+    if compound:
+        parts = list(compound[1])
+    elif is_multi_part_question(text):
+        parts = [
+            part.strip(" \t,;?!.:-—–")
+            for part in _MULTI_PART_SEPARATOR.split(text)
+            if part.strip(" \t,;?!.:-—–")
+        ]
+    else:
+        return (text,)
+    if len(parts) < 2:
+        return (text,)
+    result: list[str] = []
+    for part in parts:
+        query = part
+        if (
+            context_subject
+            and not text_fully_names_context_subject(query, context_subject)
+        ):
+            query = f"{query} — {context_subject}"
+        if query and query not in result:
+            result.append(query)
+    return tuple(result) if len(result) >= 2 else (text,)
 
 
 def requests_tool_description(question: str) -> bool:
@@ -1781,6 +1915,24 @@ _FEATURE_EXISTENCE_QUESTION = re.compile(
     r"\b(?:есть|имеется|доступ\w*|предусмотр\w*|поддержива\w*)\s+ли\b",
     re.IGNORECASE,
 )
+_FEATURE_IN_CONTAINER = re.compile(
+    r"\b(?:есть|имеется|доступ\w*|предусмотр\w*|поддержива\w*)\s+ли\s+"
+    r"(?P<feature>.+?)\s+(?:в|во|у)\s+"
+    r"(?P<container>[^?!.;,]+?)[?!.]*$",
+    re.IGNORECASE,
+)
+
+
+def feature_container_candidate(value: Any) -> str | None:
+    """Raw named container in ``есть ли X в Y``, before catalogue validation."""
+    text = " ".join(canonicalize_technical_names(value).strip().split())
+    match = _FEATURE_IN_CONTAINER.search(text)
+    if not match:
+        return None
+    candidate = match.group("container").strip(" \t«»\"'`“”„.,!?;:-—–")
+    if not candidate or len(candidate) > 120 or len(candidate.split()) > 10:
+        return None
+    return candidate
 
 
 def feature_container_subject(value: Any) -> str | None:
@@ -1809,6 +1961,12 @@ def feature_container_subject(value: Any) -> str | None:
 def _feature_container_terms(question: str, subject: str) -> list[str]:
     """Feature X explicitly queried in «есть ли X в Y?» / «Y поддерживает X?»"""
     text = canonicalize_technical_names(question)
+    generic = _FEATURE_IN_CONTAINER.search(text)
+    if generic:
+        candidate = generic.group("container").strip(" \t«»\"'`“”„.,!?;:-—–")
+        if context_subjects_overlap(candidate, subject):
+            feature_text = re.sub(r"[-_.]+", " ", generic.group("feature"))
+            return _context_tokens(feature_text)
     escaped = re.escape(subject)
     patterns = (
         rf"\b(?:есть|имеется|доступ\w*|предусмотр\w*)\s+ли\s+"
