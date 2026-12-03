@@ -1921,18 +1921,62 @@ _FEATURE_IN_CONTAINER = re.compile(
     r"(?P<container>[^?!.;,]+?)[?!.]*$",
     re.IGNORECASE,
 )
+_ANALOGOUS_FEATURE_FOLLOWUP = re.compile(
+    r"\b(?:что(?:-|\s)?то\s+похож\w*|похож\w*|аналог\w*|"
+    r"так\w*\s+же|тот\s+же|та\s+же|то\s+же)\b",
+    re.IGNORECASE,
+)
+
+
+def feature_container_pair(value: Any) -> tuple[str, str] | None:
+    """The feature and container explicitly related by an existence question."""
+    text = " ".join(canonicalize_technical_names(value).strip().split())
+    match = _FEATURE_IN_CONTAINER.search(text)
+    if not match:
+        return None
+    feature = match.group("feature").strip(" \t«»\"'`“”„.,!?;:-—–")
+    container = match.group("container").strip(" \t«»\"'`“”„.,!?;:-—–")
+    if (
+        not feature
+        or not container
+        or len(feature) > 120
+        or len(container) > 120
+        or len(feature.split()) > 10
+        or len(container.split()) > 10
+    ):
+        return None
+    return feature, container
+
+
+def analogous_feature_query(
+    question: str,
+    previous_question: str | None,
+    new_subject: str | None,
+) -> str | None:
+    """Resolve ``а в Y есть что-то похожее?`` from the preceding pair.
+
+    Only an explicit, already validated new subject and an immediately
+    preceding ``есть ли X в Z`` question are accepted. This prevents a
+    vague similarity phrase from importing an arbitrary older conversation.
+    """
+    if (
+        not previous_question
+        or not new_subject
+        or not _ANALOGOUS_FEATURE_FOLLOWUP.search(str(question or ""))
+    ):
+        return None
+    previous = feature_container_pair(previous_question)
+    if not previous:
+        return None
+    feature, _old_subject = previous
+    return f"Есть ли {feature} в {new_subject}?"
 
 
 def feature_container_candidate(value: Any) -> str | None:
     """Raw named container in ``есть ли X в Y``, before catalogue validation."""
     text = " ".join(canonicalize_technical_names(value).strip().split())
-    match = _FEATURE_IN_CONTAINER.search(text)
-    if not match:
-        return None
-    candidate = match.group("container").strip(" \t«»\"'`“”„.,!?;:-—–")
-    if not candidate or len(candidate) > 120 or len(candidate.split()) > 10:
-        return None
-    return candidate
+    pair = feature_container_pair(text)
+    return pair[1] if pair else None
 
 
 def feature_container_subject(value: Any) -> str | None:
@@ -2172,6 +2216,26 @@ def context_subjects_overlap(left: str, right: str) -> bool:
             for a in left_tokens
             for b in right_tokens
         )
+    )
+
+
+def context_subjects_equal(left: str, right: str) -> bool:
+    """Whether two labels name the same topic, not merely one topic family.
+
+    ``Fincert`` and ``Fincert Enricher`` overlap, but they are different
+    retrieval boundaries. This distinction matters when a user explicitly
+    moves from a child tool back to its parent section.
+    """
+    left_tokens = _context_tokens(canonicalize_technical_names(left))
+    right_tokens = _context_tokens(canonicalize_technical_names(right))
+    if not left_tokens or not right_tokens:
+        return False
+    return all(
+        any(_same_context_token(term, token) for token in right_tokens)
+        for term in left_tokens
+    ) and all(
+        any(_same_context_token(term, token) for token in left_tokens)
+        for term in right_tokens
     )
 
 

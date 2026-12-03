@@ -361,9 +361,15 @@ _ASK_ASSISTANT_TO_PROMPT = re.compile(
     re.IGNORECASE,
 )
 _ASK_ASSISTANT_TO_SUGGEST_TOPIC = re.compile(
-    r"^(?:(?:давай|хорошо|тогда)[,\s]+)?(?:предложи|предложите)"
-    r"(?:\s+(?:сам(?:а|и)?|мне|нам))?(?:\s+(?:тему|вопрос|вариант))?"
-    r"[?!.]*$",
+    r"^(?:(?:давай|хорошо|тогда)[,\s]+)?(?:"
+    r"(?:предложи|предложите)"
+    r"(?:\s+(?:сам(?:а|и)?|мне|нам))?"
+    r"(?:\s+(?:тему|вопрос|вариант|направление))?"
+    r"|(?:выбери|выберите|посоветуй|посоветуйте)"
+    r"[^?!.]{0,80}\b(?:тему|вопрос|вариант|направление)\b"
+    r"(?:\s+(?:для|из|по)\s+[^?!.]{1,40})?"
+    r"(?:[^?!.]{0,80}\b(?:предложи|предложите|начни|начните)\b[^?!.]{0,50})?"
+    r")[?!.]*$",
     re.IGNORECASE,
 )
 _INSTRUCTION_CATALOG_REQUEST = re.compile(
@@ -511,10 +517,13 @@ def _section_completeness_answer(
 ) -> str:
     if inventory.complete:
         head = (
-            f"Да, это все дочерние страницы, которые сейчас есть в структуре "
-            f"раздела «{inventory.name}»:"
+            f"Да, это все страницы и материалы, которые сейчас "
+            f"перечислены в разделе «{inventory.name}»:"
         )
-        tail = "Других дочерних страниц в текущей структуре раздела нет."
+        tail = (
+            "Других страниц и материалов в текущей структуре "
+            "этого раздела не видно."
+        )
     else:
         head = (
             f"В доступной части структуры раздела «{inventory.name}» видны "
@@ -564,8 +573,7 @@ async def _no_answer_for(
     if context_subject:
         return (
             f"По теме «{context_subject}» в базе знаний не нашлось информации, "
-            "которая позволила бы надёжно ответить именно на этот вопрос. "
-            "Контекст темы сохранён: можно уточнить нужный аспект или формулировку."
+            "которая позволила бы надёжно ответить именно на этот вопрос."
         )
     return _NO_ANSWER
 
@@ -1541,7 +1549,21 @@ async def _build_auto(
         or feature_container
         or catalogue_explicit_subject
     )
-    if expansion_query:
+    analogy_query = rag_pipeline.analogous_feature_query(
+        query, previous_user, explicit_subject
+    )
+    if analogy_query:
+        # The new container is explicit, while the feature comes only from the
+        # immediately preceding existence question.  Treat the reconstructed
+        # pair exactly like a self-contained question so old child context and
+        # unrelated catalogue pages cannot leak into the answer.
+        intent = "kb_question"
+        rq = analogy_query
+        scope = corpus_scope.DEFAULT_SCOPE
+        shape = rag_pipeline.DEFAULT_SHAPE
+        context_subject = explicit_subject
+        feature_container = explicit_subject
+    elif expansion_query:
         intent = "kb_question"
         rq = expansion_query
         scope = corpus_scope.DEFAULT_SCOPE
@@ -1586,7 +1608,7 @@ async def _build_auto(
         and rag_pipeline.needs_history_resolution(query)
         and not (
             named_new_subject
-            and not rag_pipeline.context_subjects_overlap(
+            and not rag_pipeline.context_subjects_equal(
                 active_subject, named_new_subject
             )
         )
@@ -1801,7 +1823,7 @@ async def _build_auto(
             and (
                 not feature_container
                 or rag_pipeline.source_supports_feature_in_container(
-                    query, feature_container, fragment
+                    answer_query, feature_container, fragment
                 )
             )
         ]
@@ -1830,7 +1852,7 @@ async def _build_auto(
         # «бизнес-показатели…») and erase the evidence used by the relation test.
         fragments = [
             rag_pipeline.prune_conflicting_feature_evidence(
-                query, feature_container, fragment
+                answer_query, feature_container, fragment
             )
             for fragment in fragments
         ]
@@ -2097,8 +2119,16 @@ async def _build_auto(
     reset_answer_history = bool(
         active_subject
         and resolved_context_subject
-        and not rag_pipeline.context_subjects_overlap(
-            active_subject, resolved_context_subject
+        and (
+            not rag_pipeline.context_subjects_overlap(
+                active_subject, resolved_context_subject
+            )
+            or (
+                explicit_subject
+                and not rag_pipeline.context_subjects_equal(
+                    active_subject, resolved_context_subject
+                )
+            )
         )
     )
 

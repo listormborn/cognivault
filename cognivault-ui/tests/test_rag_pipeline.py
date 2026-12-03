@@ -2092,7 +2092,7 @@ def test_explicit_product_switch_overrides_a_narrower_active_tool(monkeypatch):
     )
 
     ctx = _build(
-        "Есть ли мониторинг в Финцерте?",
+        "Теперь отдельно проверь: есть ли мониторинг в Финцерте?",
         [
             {"role": "user", "content": "Что такое Fincert Enricher?"},
             {"role": "assistant", "content": "Это инструмент обогащения."},
@@ -2103,6 +2103,65 @@ def test_explicit_product_switch_overrides_a_narrower_active_tool(monkeypatch):
     assert seen[0][0] == "Есть ли мониторинг в Fincert?"
     assert ctx.context_subject == "Fincert"
     assert [source["path"] for source in ctx.sources] == [fincert["path"]]
+
+
+def test_parent_and_child_are_related_but_not_the_same_context():
+    assert rag_pipeline.context_subjects_overlap("Fincert Enricher", "Fincert")
+    assert not rag_pipeline.context_subjects_equal(
+        "Fincert Enricher", "Fincert"
+    )
+    assert rag_pipeline.context_subjects_equal("Финцерт", "Fincert")
+
+
+def test_analogy_followup_rebuilds_the_feature_for_the_new_section(monkeypatch):
+    arm_monitoring = _frag(
+        1,
+        text="В АРМ DS бизнес-мониторинг описан в карточке модели.",
+    )
+    arm_monitoring.update(
+        path="Продукты/АРМ DS/Бизнес-мониторинг.md",
+        title="Бизнес-мониторинг в АРМ DS",
+    )
+    arm_index = _frag(
+        2,
+        text="В разделе АРМ DS есть мониторинг моделей, дообучение и нормализация.",
+    )
+    arm_index.update(path="Продукты/АРМ DS.md", title="АРМ DS")
+    seen = _install_retrieval(monkeypatch, [arm_index, arm_monitoring])
+    _install_complete_json(
+        monkeypatch,
+        lambda prompt: {
+            # Deliberately broad model rewrite: deterministic dialogue state
+            # must restore the exact feature from the preceding question.
+            "intent": "kb_question",
+            "standalone_question": "Что есть в АРМ DS?",
+            "uses_history": True,
+            "context_subject": "АРМ DS",
+        }
+        if _is_condense(prompt)
+        else {"grades": [{"id": 1, "score": 5}]},
+    )
+
+    ctx = _build(
+        "А в АРМ DS есть что-то похожее?",
+        [
+            {
+                "role": "user",
+                "content": "Есть ли бизнес-мониторинг в Fincert?",
+            },
+            {
+                "role": "assistant",
+                "content": "В Fincert описан бизнес-мониторинг.",
+            },
+        ],
+        active_context={"subject": "Fincert"},
+    )
+
+    assert seen[0][0] == "Есть ли бизнес-мониторинг в АРМ DS?"
+    assert ctx.context_subject == "АРМ DS"
+    assert [source["path"] for source in ctx.sources] == [
+        arm_monitoring["path"]
+    ]
 
 
 def test_any_catalogue_section_can_override_an_unrelated_active_topic(monkeypatch):
@@ -2504,9 +2563,10 @@ def test_completeness_followup_for_a_section_uses_catalogue_without_search(
     assert seen == []
     assert ctx.context_subject == "Fincert"
     assert ctx.answer_override is not None
-    assert "это все дочерние страницы" in ctx.answer_override
+    assert "это все страницы и материалы" in ctx.answer_override
     assert "- Fincert Enricher" in ctx.answer_override
-    assert "Других дочерних страниц" in ctx.answer_override
+    assert "Других страниц и материалов" in ctx.answer_override
+    assert "дочерн" not in ctx.answer_override.lower()
 
 
 def test_completeness_followup_without_catalogue_searches_the_active_section(
@@ -2788,7 +2848,16 @@ def test_bare_ask_me_a_question_continues_the_dialogue_from_real_topics(
     assert seen == []
 
 
-@pytest.mark.parametrize("question", ["предложи", "Предложи сам", "Предложи тему"])
+@pytest.mark.parametrize(
+    "question",
+    [
+        "предложи",
+        "Предложи сам",
+        "Предложи тему",
+        "Выбери одну полезную тему и предложи начать с неё.",
+        "Посоветуй направление для разговора",
+    ],
+)
 def test_short_suggest_request_proposes_a_real_topic_without_search(
     monkeypatch, question
 ):
@@ -3793,6 +3862,7 @@ def test_any_empty_followup_names_its_preserved_topic(monkeypatch):
 
     assert "По теме «Каталог моделей»" in ctx.answer_override
     assert "именно на этот вопрос" in ctx.answer_override
+    assert "Контекст темы" not in ctx.answer_override
     assert ctx.answer_override != rag._NO_ANSWER
 
 
