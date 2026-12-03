@@ -73,6 +73,10 @@ SYSTEM_PROMPT = """Ты — ассистент по базе знаний. От�
 - В источниках встречаются markdown-таблицы: внимательно сопоставляй значения ячеек
   с заголовками их столбцов и строк.
 - Отвечай на русском языке, кратко и по делу.
+- «В двух словах» и «в трёх словах» означают простое краткое объяснение
+  одним законченным предложением. Считай слова только при явном требовании точного числа.
+- Если спрашивают, где находится инструкция, укажи её название с номером
+  источника рядом. Внутренний путь не заменяет ссылку на документ.
 - По умолчанию сначала дай достаточное краткое резюме: прямой ответ и 2–5
   ключевых фактов или шагов. Не пересказывай подряд все найденные фрагменты.
   Подробности, полный перечень и внутреннее устройство добавляй только когда
@@ -210,6 +214,7 @@ NO_RAG_SYSTEM_PROMPT = """Ты — ассистент по базе знаний
 - Если просят сделать прошлый ответ проще, короче, пошаговым, списком или
   таблицей, измени только форму последнего содержательного ответа. Сохрани его
   смысл, ограничения и ссылки на источники; не добавляй новых фактов.
+- «В двух словах» и «в трёх словах» означают одно короткое законченное предложение.
 - Если пользователь коротко сообщает, что прошлый ответ неверен или не по теме,
   спокойно признай это и попроси уточнить, что именно нужно исправить. Не спорь,
   не повторяй тот же ответ и не придумывай исправление без поиска.
@@ -368,6 +373,7 @@ _ASK_ASSISTANT_TO_SUGGEST_TOPIC = re.compile(
     r"|(?:выбери|выберите|посоветуй|посоветуйте)"
     r"[^?!.]{0,80}\b(?:тему|вопрос|вариант|направление)\b"
     r"(?:\s+(?:для|из|по)\s+[^?!.]{1,40})?"
+    r"(?:\s+(?:с\s+чего\s+начать|для\s+начала))?"
     r"(?:[^?!.]{0,80}\b(?:предложи|предложите|начни|начните)\b[^?!.]{0,50})?"
     r")[?!.]*$",
     re.IGNORECASE,
@@ -470,8 +476,8 @@ def _topic_suggestion_answer(topics: list[str]) -> str:
             "описание или поискать инструкцию по конкретной задаче."
         )
     return (
-        "Предлагаю начать с продукта или инструмента, с которым вы сейчас "
-        "работаете. Напишите его название — я найду описание или инструкцию."
+        "Можем начать с краткого обзора продуктов команды или посмотреть, "
+        "какие есть инструкции для знакомства с ними. Что вам удобнее?"
     )
 
 
@@ -1644,10 +1650,27 @@ async def _build_auto(
             scope=scope,
             hidden_calls=hidden,
         )
-    raw_example_request = rag_pipeline.requests_example(query)
-    example_request = raw_example_request or rag_pipeline.requests_example(rq)
-    raw_exact_example = rag_pipeline.requires_exact_example(query)
-    exact_example = raw_exact_example or rag_pipeline.requires_exact_example(rq)
+    requested_content = re.sub(
+        r"^если\s+[^,.!?]{0,100}\b(?:пример\w*|шаблон\w*|образ\w*)\s+нет\s*,\s*",
+        "", query, flags=re.I,
+    )
+    raw_example_request = rag_pipeline.requests_example(requested_content)
+    asks_for_parameters = bool(re.search(
+        r"\b(?:перечисл\w*|назов\w*|покаж\w*|какие)\b[^.!?]*"
+        r"\b(?:параметр\w*|поля|полей|настройк\w*)\b", query, re.I
+    ))
+    if asks_for_parameters and not raw_example_request:
+        rq = (
+            f"{requested_content} — {context_subject}"
+            if context_subject else requested_content
+        )
+    example_request = raw_example_request or (
+        not asks_for_parameters and rag_pipeline.requests_example(rq)
+    )
+    raw_exact_example = rag_pipeline.requires_exact_example(requested_content)
+    exact_example = raw_exact_example or (
+        not asks_for_parameters and rag_pipeline.requires_exact_example(rq)
+    )
     # A condense model must not silently drop the user's request for a ready
     # example. Keep the resolved standalone subject and restore the original
     # format constraint for grading and final generation if it did.
@@ -2391,6 +2414,7 @@ async def build_rag_context(
     query_text = str(query or "")
     if (
         rag_pipeline.requests_action_delegation(query_text)
+        and not rag_pipeline.kb_action_instruction_query(query_text)
         and rag_pipeline.has_kb_action_context(query_text, messages)
     ):
         return RagContext(
