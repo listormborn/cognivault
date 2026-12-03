@@ -2856,6 +2856,8 @@ def test_bare_ask_me_a_question_continues_the_dialogue_from_real_topics(
         "Предложи тему",
         "Выбери одну полезную тему и предложи начать с неё.",
         "Посоветуй направление для разговора",
+        "Посоветуй одно полезное направление для начала.",
+        "Предложи, с чего начать",
     ],
 )
 def test_short_suggest_request_proposes_a_real_topic_without_search(

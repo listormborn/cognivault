@@ -366,7 +366,9 @@ _ASK_ASSISTANT_TO_PROMPT = re.compile(
     re.IGNORECASE,
 )
 _ASK_ASSISTANT_TO_SUGGEST_TOPIC = re.compile(
-    r"^(?:(?:давай|хорошо|тогда)[,\s]+)?(?:"
+    r"^(?:(?:давай|хорошо|тогда|пожалуйста|можешь)[,\s]+)?(?:"
+    r"(?:посоветуй|предложи)(?:\s+мне)?[,]?\s+с\s+чего\s+начать"
+    r"|"
     r"(?:предложи|предложите)"
     r"(?:\s+(?:сам(?:а|и)?|мне|нам))?"
     r"(?:\s+(?:тему|вопрос|вариант|направление))?"
@@ -1425,7 +1427,7 @@ async def _build_auto(
         user_turns.pop()
     previous_user = user_turns[-1] if user_turns else None
 
-    if _ASK_ASSISTANT_TO_SUGGEST_TOPIC.fullmatch(query.strip()):
+    if _ASK_ASSISTANT_TO_SUGGEST_TOPIC.fullmatch(" ".join(query.split())):
         topics = await corpus_tree.top_level_topics(cv, limit=6)
         suggested = topics[0] if topics else None
         return RagContext(
@@ -1582,11 +1584,23 @@ async def _build_auto(
         shape = "list"
         context_subject = active_subject
     elif topic_opening_subject:
+        topic_opening_subject = explicit_subject or topic_opening_subject
         intent = rag_pipeline.TOPIC_OPENING_INTENT
         rq = topic_opening_subject
         scope = corpus_scope.DEFAULT_SCOPE
         shape = rag_pipeline.DEFAULT_SHAPE
         context_subject = topic_opening_subject
+    elif explicit_subject and (
+        (active_subject and not rag_pipeline.context_subjects_equal(
+            active_subject, explicit_subject
+        ))
+        or intent == rag_pipeline.OUT_OF_SCOPE_INTENT
+    ):
+        intent = "kb_question"
+        rq = rag_pipeline.canonicalize_technical_names(query)
+        scope = corpus_scope.DEFAULT_SCOPE
+        shape = condensed.shape
+        context_subject = explicit_subject
     elif intent == rag_pipeline.OUT_OF_SCOPE_INTENT:
         return RagContext(
             intent=intent,
@@ -2464,7 +2478,9 @@ async def build_rag_context(
             standalone_question=query,
             answer_override=rag_pipeline.CONTEXT_CLARIFICATION_ANSWER,
         )
-    if _EXTERNAL_ACTION_REQUEST.search(query_text):
+    if _EXTERNAL_ACTION_REQUEST.search(query_text) and not (
+        _ASK_ASSISTANT_TO_SUGGEST_TOPIC.fullmatch(" ".join(query_text.split()))
+    ):
         return RagContext(
             intent="out_of_scope",
             standalone_question=query,

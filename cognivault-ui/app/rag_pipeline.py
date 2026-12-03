@@ -1707,6 +1707,8 @@ _CONTEXT_GENERIC_TOKENS = {
 # ``Fincert-enricher``.  Longer/more specific rules come first so a compound
 # name is replaced atomically and cannot collapse to its parent product.
 _TECHNICAL_NAME_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bавто[- ]?дообучени(?:е|я|ю|ем|и)\b", re.I),
+     "Автоматическое дообучение"),
     (
         re.compile(
             r"(?<![\w])фин[цс]ерт(?:а|е|ом|у)?[\s-]+"
