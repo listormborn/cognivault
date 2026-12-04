@@ -353,7 +353,7 @@
 
   /* ============================ MARKDOWN (tiny, safe) ============================
    * Supported: ``` fenced code ```, ### headings, - / 1. lists, **bold**,
-   * `inline code`, [text](url) links, paragraphs. HTML is escaped FIRST.
+   * *italic*, `inline code`, [text](url) links, paragraphs. HTML is escaped FIRST.
    */
   // private-use sentinels wrap protected inline-code placeholders so the
   // digit index cannot collide with real digits in the surrounding text.
@@ -367,15 +367,25 @@
       codes.push("<code>" + c + "</code>");
       return CODE_OPEN + (codes.length - 1) + CODE_CLOSE;
     });
-    // bold
-    s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+    function renderEmphasis(value) {
+      return value
+        .replace(/\*\*\*([^*]+)\*\*\*/g, "<strong><em>$1</em></strong>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/(^|[^*\\])\*(?![\s*])([^*]*?[^\s*])\*(?!\*)/g, "$1<em>$2</em>")
+        .replace(/(^|[^\w_\\])_(?![\s_])([^_]*?[^\s_])_(?![\w_])/g, "$1<em>$2</em>");
+    }
     // links [text](url) — only http(s)/relative, escaped href
     s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, function (_m, t, url) {
       if (!/^(https?:\/\/|\/|mailto:)/i.test(url)) return t;
-      return '<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + t + "</a>";
+      codes.push('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' +
+        renderEmphasis(t) + "</a>");
+      return CODE_OPEN + (codes.length - 1) + CODE_CLOSE;
     });
+    s = renderEmphasis(s);
     // restore inline code
-    s = s.replace(/\uE000(\d+)\uE001/g, function (_m, i) { return codes[Number(i)]; });
+    const restore = (_m, i) => codes[Number(i)];
+    s = s.replace(/\uE000(\d+)\uE001/g, restore)
+      .replace(/\uE000(\d+)\uE001/g, restore);
     return s;
   }
 

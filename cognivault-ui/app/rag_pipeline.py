@@ -1282,6 +1282,17 @@ _EXPLICIT_TARGET_AFTER_PREPOSITION = re.compile(
     r"\b(?:для|в|во|по|у)\s+(?P<target>[a-zа-яё0-9][a-zа-яё0-9_.-]*)",
     re.IGNORECASE,
 )
+_BLOOM_FILTER = re.compile(
+    r"\b(?:фильтр\w*\s+(?:блума|bloom)|bloom[\s-]+(?:filter|фильтр\w*)|bloom)\b",
+    re.IGNORECASE,
+)
+
+
+def named_method_query(question: str) -> str | None:
+    """Keep an explicitly named method searchable without treating it as a product."""
+    if not _BLOOM_FILTER.search(question):
+        return None
+    return _BLOOM_FILTER.sub("Bloom filter (фильтр Блума)", question)
 
 
 def _has_explicit_target(question: str) -> bool:

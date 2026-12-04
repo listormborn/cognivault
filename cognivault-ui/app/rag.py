@@ -60,10 +60,10 @@ SYSTEM_PROMPT = """Ты — ассистент по базе знаний. От�
   для которой есть подтверждение. Отсутствие сведений по одной части не отменяет
   ответ на остальные: для неподтверждённой части отдельно и кратко скажи, что
   соответствующей информации в базе знаний не нашлось.
-- Если в источниках нет НИЧЕГО по вопросу — вежливо скажи: «К сожалению, в базе
-  знаний я не нашёл информации, которая позволила бы надёжно ответить на этот
-  вопрос. Попробуйте уточнить формулировку или указать название продукта,
-  процесса или инструмента — я выполню поиск ещё раз». После этого остановись.
+- Если в источниках нет НИЧЕГО по вопросу, кратко и естественно скажи, каких
+  именно сведений не нашлось в базе знаний (описания, инструкции, параметра
+  или готового примера). Учитывай формулировку вопроса и не повторяй дословно
+  предыдущий ответ об отсутствии сведений. После этого остановись.
   Это ответ целиком, а не вступление: если дальше ты всё же что-то перечисляешь,
   значит ответ у тебя есть и начинать с отказа нельзя.
 - Если вопрос просит объяснить термин или объект, а источники только упоминают
@@ -556,6 +556,7 @@ async def _no_answer_for(
     cv: dict[str, Any] | None = None,
     fragments: list[dict[str, Any]] | None = None,
     context_subject: str | None = None,
+    previous_answer: str = "",
 ) -> str:
     subject = rag_pipeline.description_subject(question)
     if rag_pipeline.requests_tool_description(question):
@@ -581,10 +582,14 @@ async def _no_answer_for(
             "продукт или процесс, в котором оно используется, я попробую поискать точнее."
         )
     if context_subject:
+        if previous_answer.startswith(f"По теме «{context_subject}»"):
+            return f"В документах по теме «{context_subject}» ответа на этот вопрос нет."
         return (
             f"По теме «{context_subject}» в базе знаний не нашлось информации, "
             "которая позволила бы надёжно ответить именно на этот вопрос."
         )
+    if previous_answer == _NO_ANSWER:
+        return "В базе знаний не нашлось сведений, чтобы ответить на этот вопрос."
     return _NO_ANSWER
 
 
@@ -1559,6 +1564,7 @@ async def _build_auto(
         or feature_container
         or catalogue_explicit_subject
     )
+    method_query = rag_pipeline.named_method_query(query)
     analogy_query = rag_pipeline.analogous_feature_query(
         query, previous_user, explicit_subject
     )
@@ -1592,6 +1598,12 @@ async def _build_auto(
         scope = corpus_scope.DEFAULT_SCOPE
         shape = rag_pipeline.DEFAULT_SHAPE
         context_subject = topic_opening_subject
+    elif method_query:
+        intent = "kb_question"
+        rq = method_query
+        scope = corpus_scope.DEFAULT_SCOPE
+        shape = condensed.shape
+        context_subject = explicit_subject
     elif explicit_subject and (
         (active_subject and not rag_pipeline.context_subjects_equal(
             active_subject, explicit_subject
@@ -1627,6 +1639,7 @@ async def _build_auto(
     named_new_subject = explicit_subject or requested_description_subject
     dependent_on_active = bool(
         active_subject
+        and not method_query
         and rag_pipeline.needs_history_resolution(query)
         and not (
             named_new_subject
@@ -1648,6 +1661,7 @@ async def _build_auto(
             rq = f"{raw_query} — {active_subject}"
     if (
         not context_subject
+        and not method_query
         and active_subject
         and scope == corpus_scope.DEFAULT_SCOPE
         and rag_pipeline.text_mentions_context_subject(rq, active_subject)
@@ -1707,6 +1721,7 @@ async def _build_auto(
             cv,
             available,
             context_subject=context_subject,
+            previous_answer=previous_assistant,
         )
 
     if example_request and not rag_pipeline.example_subject_terms(rq):
@@ -2157,17 +2172,16 @@ async def _build_auto(
     )
     reset_answer_history = bool(
         active_subject
-        and resolved_context_subject
         and (
-            not rag_pipeline.context_subjects_overlap(
-                active_subject, resolved_context_subject
-            )
-            or (
-                explicit_subject
-                and not rag_pipeline.context_subjects_equal(
+            method_query
+            or (resolved_context_subject and (
+                not rag_pipeline.context_subjects_overlap(
                     active_subject, resolved_context_subject
                 )
-            )
+                or (explicit_subject and not rag_pipeline.context_subjects_equal(
+                    active_subject, resolved_context_subject
+                ))
+            ))
         )
     )
 

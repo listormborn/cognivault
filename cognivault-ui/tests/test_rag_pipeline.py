@@ -3844,6 +3844,38 @@ def test_other_examples_followup_names_the_active_topic_when_none_are_found(
     assert ctx.answer_override != rag._NO_ANSWER
 
 
+@pytest.mark.parametrize("method", ["фильтра Блума", "Bloom filter", "bloom"])
+def test_named_method_search_does_not_inherit_training_context(monkeypatch, method):
+    seen = _install_retrieval(monkeypatch, [])
+    _install_complete_json(
+        monkeypatch,
+        lambda prompt: {
+            "intent": "kb_question",
+            "standalone_question": "Как запустить дообучение?",
+            "context_subject": "Автоматическое дообучение",
+            "uses_history": True,
+        },
+    )
+    ctx = _build(
+        f"Как создать связь с помощью {method} по IP?",
+        _history(),
+        active_context={"subject": "Автоматическое дообучение"},
+    )
+    assert "Bloom filter" in seen[0][0]
+    assert "по IP" in seen[0][0]
+    assert "дообучение" not in seen[0][0].lower()
+    assert ctx.context_subject is None
+
+
+def test_repeated_no_answer_gets_an_alternate_wording():
+    first = asyncio.run(rag._no_answer_for("Где посмотреть статус?"))
+    second = asyncio.run(
+        rag._no_answer_for("Где посмотреть статус?", previous_answer=first)
+    )
+    assert first != second
+    assert "в базе знаний" in second.lower()
+
+
 def test_any_empty_followup_names_its_preserved_topic(monkeypatch):
     _install_retrieval(monkeypatch, [])
     _install_complete_json(
