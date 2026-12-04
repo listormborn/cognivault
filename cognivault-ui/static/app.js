@@ -390,6 +390,7 @@
   }
 
   function renderMarkdown(text) {
+    const unorderedItem = /^\s*[-*+]\s+(.*)$/;
     const lines = String(text).replace(/\r\n/g, "\n").split("\n");
     let html = "";
     let i = 0;
@@ -424,9 +425,17 @@
       if (h) { flushPara(); closeList(); html += "<h3>" + renderInline(h[1]) + "</h3>"; i++; continue; }
 
       // unordered list
-      const ul = line.match(/^\s*[-*]\s+(.*)$/);
+      const ul = line.match(unorderedItem);
       if (ul) {
         flushPara();
+        // A short label introducing the next items is a group heading.
+        const label = ul[1].trim().replace(/^\*\*(.+)\*\*$/, "$1");
+        if (/^[^:.!?]{1,60}:$/.test(label) &&
+            unorderedItem.test(lines[i + 1] || "")) {
+          closeList();
+          html += "<p><strong>" + renderInline(label) + "</strong></p>";
+          i++; continue;
+        }
         if (listType !== "ul") { closeList(); html += "<ul>"; listType = "ul"; }
         html += "<li>" + renderInline(ul[1]) + "</li>";
         i++; continue;
