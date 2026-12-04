@@ -707,6 +707,35 @@ _EXTERNAL_ACTION_ANSWER = (
     "Этот запрос не относится к темам базы знаний. Я могу помочь с вопросами "
     "о продуктах, инструментах и процессах, которые в ней описаны."
 )
+_EXTERNAL_ANSWER_BY_TOPIC = (
+    (
+        re.compile(
+            r"\b(?:рец[еэ]?пт\w*|пирог\w*|выпечк\w*|"
+            r"меню\s+на\s+неделю)\b", re.I
+        ),
+        "Кулинарных рецептов в базе знаний нет. Зато могу помочь найти "
+        "инструкцию по рабочему инструменту.",
+    ),
+    (
+        re.compile(r"\b(?:гостиниц\w*|отел[ьяею]\w*|билет\w*)\b", re.I),
+        "С поездкой я не помогу. Если вам нужна инструкция по рабочему инструменту, "
+        "могу поискать её в базе знаний.",
+    ),
+    (
+        re.compile(r"\b(?:холодильник\w*|телевизор\w*|оплати\w*|покупк\w*)\b", re.I),
+        "С покупками я не помогаю. Могу подсказать, как пользоваться "
+        "инструментами, описанными в базе знаний.",
+    ),
+)
+
+
+def _external_answer(question: str) -> str:
+    for pattern, answer in _EXTERNAL_ANSWER_BY_TOPIC:
+        if pattern.search(question):
+            return answer
+    return _EXTERNAL_ACTION_ANSWER
+
+
 _KB_ACTION_LIMITATION = (
     "Я не могу выполнить это действие в системе за вас, но могу помочь по "
     "инструкции из базы знаний."
@@ -1619,7 +1648,7 @@ async def _build_auto(
         return RagContext(
             intent=intent,
             standalone_question=query,
-            answer_override=_EXTERNAL_ACTION_ANSWER,
+            answer_override=_external_answer(query),
             hidden_calls=hidden,
         )
     else:
@@ -2500,7 +2529,7 @@ async def build_rag_context(
         return RagContext(
             intent="out_of_scope",
             standalone_question=query,
-            answer_override=_EXTERNAL_ACTION_ANSWER,
+            answer_override=_external_answer(query_text),
         )
 
     mode = str(rcfg.get("mode", "auto"))

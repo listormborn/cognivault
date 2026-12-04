@@ -1522,11 +1522,7 @@ def test_external_action_is_refused_before_model_and_retrieval(monkeypatch, quer
     ctx = _build(query, _history())
 
     assert ctx.intent == "out_of_scope"
-    assert ctx.answer_override == rag._EXTERNAL_ACTION_ANSWER
-    assert ctx.answer_override == (
-        "Этот запрос не относится к темам базы знаний. Я могу помочь с "
-        "вопросами о продуктах, инструментах и процессах, которые в ней описаны."
-    )
+    assert ctx.answer_override == rag._external_answer(query)
     assert ctx.standalone_question == query
     assert ctx.sources == []
     assert seen == []
@@ -2729,7 +2725,7 @@ def test_condense_out_of_scope_stops_before_retrieval(monkeypatch):
     ctx = _build("Составь меню на неделю", _history())
 
     assert ctx.intent == "out_of_scope"
-    assert ctx.answer_override == rag._EXTERNAL_ACTION_ANSWER
+    assert "Кулинарных рецептов" in ctx.answer_override
     assert ctx.sources == []
     assert seen == []
 
