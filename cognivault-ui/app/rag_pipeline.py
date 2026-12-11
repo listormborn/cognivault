@@ -1195,6 +1195,66 @@ def accepted_artifact_offer(question: str, previous_answer: str) -> set[str]:
     if re.search(r"\b(?:тетрад\w*|ноутбук\w*|notebook\w*)\b", target, re.I):
         kinds.add("тетрадка")
     return kinds
+
+
+_OFFER_CLAUSE = re.compile(
+    r"\b(?:могу(?: также)?|можем|хотите(?:, я)?|давайте)\s*,?\s*"
+    r"(?P<action>[^.!?\n]+)[.!?]*$", re.I,
+)
+_OFFER_ACTION = re.compile(
+    r"^(?:объясн\w*|рассказ\w*|расскаж\w*|опис\w*|опиш\w*|разобрать|"
+    r"показ\w*|покаж\w*|перечисл\w*|сравн\w*|найти|найду|"
+    r"привести|приведу|дать|открыть|поделиться|поискать)\b", re.I,
+)
+_OFFER_SELECTIONS = {
+    "steps": r"(?:по шагам|пошагово|пошаговое описание)",
+    "example": r"(?:готовый )?пример",
+    "notebook": r"(?:тетрадк[ау]|ноутбук)",
+    "explain": r"(?:простыми словами|краткое описание|объясни(?:те)?|расскажи(?:те)?)",
+    "list": r"перечисли(?:те)?",
+    "lookup": r"(?:покажи(?:те)?|инструкци[яю])",
+    "compare": r"сравни(?:те)?",
+}
+
+
+def _offer_action_kind(action: str) -> str:
+    if re.search(r"\b(?:тетрад\w*|ноутбук\w*|notebook\w*)\b", action, re.I):
+        return "notebook"
+    if requests_example(action):
+        return "example"
+    if re.search(r"пошагов|по шагам", action, re.I):
+        return "steps"
+    if re.search(r"сравн|разниц|отличи", action, re.I):
+        return "compare"
+    if re.match(r"перечисл", action, re.I):
+        return "list"
+    if re.search(r"\b(?:где|инструкци\w*)\b", action, re.I):
+        return "lookup"
+    return "explain"
+
+
+def resolve_assistant_offer(
+    question: str, previous_answer: str
+) -> list[tuple[str, str]]:
+    """Resolve a confirmation or a choice to actions from the last offer."""
+    reply = " ".join(question.split()).strip(" ?!.")
+    affirmative = bool(_AFFIRMATIVE_FOLLOWUP.fullmatch(reply))
+    if not affirmative:
+        reply = re.sub(r"^(?:да|давай(?:те)?)[, ]+", "", reply, flags=re.I)
+    offer = _OFFER_CLAUSE.search(previous_answer)
+    if not offer:
+        return []
+    clauses = re.split(r"\s*,?\s+или\s+", offer.group("action"), flags=re.I)
+    actions = []
+    for clause in clauses:
+        if not _OFFER_ACTION.match(clause) and not re.fullmatch(
+            r"(?:тетрад\w*|ноутбук\w*|пример\w*)", clause, re.I
+        ):
+            continue
+        kind = _offer_action_kind(clause)
+        if affirmative or re.fullmatch(_OFFER_SELECTIONS[kind], reply, re.I):
+            actions.append((kind, clause))
+    return actions
 _NEGATIVE_ANSWER_FEEDBACK = re.compile(
     r"^(?:нет[,.]?\s+)?(?:это\s+)?(?:"
     r"не\s+то|неверно|неправильно|ответ\s+не\s+по\s+теме|"

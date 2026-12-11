@@ -3874,6 +3874,58 @@ def test_accepted_artifact_offer(reply, offer, expected):
     assert rag_pipeline.accepted_artifact_offer(reply, offer) == expected
 
 
+@pytest.mark.parametrize(("reply", "offer", "expected"), [
+    ("Давай", "Могу объяснить продукт простыми словами.", ["explain"]),
+    ("Расскажи", "Могу рассказать, зачем нужен мониторинг.", ["explain"]),
+    ("Да", "Могу объяснить PSI или дать пошаговое описание.", ["explain", "steps"]),
+    ("По шагам", "Что выбрать? Могу объяснить PSI или дать пошаговое описание.", ["steps"]),
+    ("Покажи", "Могу показать, где посмотреть статус.", ["lookup"]),
+    ("Да, перечисли", "Могу перечислить обязательные поля.", ["list"]),
+    ("Хорошо", "Могу объяснить разницу между потоками.", ["compare"]),
+    ("Тетрадку", "Могу показать пример или тетрадку.", ["notebook"]),
+    ("А теперь объясни дообучение", "Могу объяснить YAFCA.", []),
+    ("Давай", "Описание другого инструмента.", []),
+])
+def test_resolve_assistant_offer(reply, offer, expected):
+    assert [
+        kind for kind, _ in rag_pipeline.resolve_assistant_offer(reply, offer)
+    ] == expected
+
+
+def test_accepting_explanation_keeps_topic_even_if_model_routes_to_smalltalk(
+    monkeypatch,
+):
+    seen = _install_retrieval(monkeypatch, [])
+    _install_complete_json(monkeypatch, lambda _: {"intent": "smalltalk"})
+    ctx = _build(
+        "Да, давай",
+        [
+            {"role": "user", "content": "Расскажи про Fincert Enricher"},
+            {"role": "assistant", "content": "Могу объяснить продукт простыми словами."},
+        ],
+        active_context={"subject": "Fincert Enricher"},
+    )
+    assert ctx.intent == "kb_question"
+    assert ctx.context_subject == "Fincert Enricher"
+    assert seen[0][0] == "Что такое «Fincert Enricher»?"
+
+
+def test_accepted_lookup_keeps_the_offered_task_and_topic(monkeypatch):
+    seen = _install_retrieval(monkeypatch, [])
+    _install_complete_json(monkeypatch, lambda _: {"intent": "smalltalk"})
+    ctx = _build(
+        "Покажи",
+        [
+            {"role": "user", "content": "Расскажи про Fincert Enricher"},
+            {"role": "assistant", "content": "Могу показать, где посмотреть статус."},
+        ],
+        active_context={"subject": "Fincert Enricher"},
+    )
+    assert ctx.intent == "kb_question"
+    assert ctx.context_subject == "Fincert Enricher"
+    assert seen[0][0] == "Нужно показать, где посмотреть статус. Тема: Fincert Enricher."
+
+
 def test_repeated_no_answer_gets_an_alternate_wording():
     first = asyncio.run(rag._no_answer_for("Где посмотреть статус?"))
     second = asyncio.run(

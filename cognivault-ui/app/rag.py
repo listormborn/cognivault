@@ -1509,7 +1509,40 @@ async def _build_auto(
     # If the assistant has just offered real catalogue directions, «какие ещё
     # есть?» asks for that collection, not for a product clarification.
     previous_assistant = _last_assistant_text(messages)
-    accepted_offer = rag_pipeline.accepted_artifact_offer(query, previous_assistant)
+    offers = rag_pipeline.resolve_assistant_offer(query, previous_assistant)
+    if len(offers) > 1:
+        choices = " или ".join(action for _, action in offers)
+        return RagContext(
+            intent=rag_pipeline.CONTEXT_CLARIFICATION_INTENT,
+            context_subject=active_subject or None,
+            answer_override=f"Что именно вам показать или объяснить? Могу {choices}.",
+        )
+    offer_kind, offer_action = offers[0] if offers else ("", "")
+    accepted_offer = {
+        "example": {"пример"},
+        "notebook": {"тетрадка"},
+    }.get(offer_kind, set())
+    explain_offer = offer_kind in {"explain", "steps"}
+    explanation_followup = re.fullmatch(
+        r"(?:(?:ты|вы)\s+предложил\w*\s+пошаговое описание[, ]+так\s+)?"
+        r"(?:объясни(?:те)?|опиши(?:те)?|расскажи(?:те)?)"
+        r"(?:\s+(?:простыми словами|пошагово|по шагам|матом))?[?!.]*",
+        query.strip(), re.I,
+    )
+    explain_offer = explain_offer or bool(explanation_followup and active_subject)
+    wants_steps = offer_kind == "steps" or (
+        explain_offer and bool(re.search(r"пошагов|по шагам", query, re.I))
+    )
+    if offer_kind and not active_subject and offer_kind != "compare":
+        return RagContext(
+            intent=rag_pipeline.CONTEXT_CLARIFICATION_INTENT,
+            answer_override="По какому продукту или инструменту продолжить?",
+        )
+    if explain_offer and not active_subject:
+        return RagContext(
+            intent=rag_pipeline.CONTEXT_CLARIFICATION_INTENT,
+            answer_override="Какой продукт объяснить простыми словами?",
+        )
     if accepted_offer and (len(accepted_offer) > 1 or not active_subject):
         return RagContext(
             intent=rag_pipeline.CONTEXT_CLARIFICATION_INTENT,
@@ -1617,6 +1650,25 @@ async def _build_auto(
         scope = corpus_scope.DEFAULT_SCOPE
         shape = rag_pipeline.DEFAULT_SHAPE
         context_subject = active_subject
+    elif explain_offer:
+        intent = "kb_question"
+        rq = (
+            f"Как работать с «{active_subject}» пошагово?"
+            if wants_steps else f"Что такое «{active_subject}»?"
+        )
+        scope = corpus_scope.DEFAULT_SCOPE
+        shape = "procedure" if wants_steps else rag_pipeline.DEFAULT_SHAPE
+        context_subject = active_subject
+        if re.search(r"\b(?:зачем|почему|для чего|как)\b", offer_action, re.I):
+            rq = f"Нужно {offer_action}. Тема: {active_subject}."
+    elif offer_kind:
+        intent = "kb_question"
+        rq = f"Нужно {offer_action}."
+        if active_subject and offer_kind != "compare":
+            rq += f" Тема: {active_subject}."
+        scope = corpus_scope.DEFAULT_SCOPE
+        shape = "list" if offer_kind == "list" else rag_pipeline.DEFAULT_SHAPE
+        context_subject = active_subject or None
     elif analogy_query:
         # The new container is explicit, while the feature comes only from the
         # immediately preceding existence question.  Treat the reconstructed
@@ -1688,6 +1740,7 @@ async def _build_auto(
     named_new_subject = explicit_subject or requested_description_subject
     dependent_on_active = bool(
         active_subject
+        and not offer_kind
         and not method_query
         and rag_pipeline.needs_history_resolution(query)
         and not (
@@ -1918,7 +1971,7 @@ async def _build_auto(
     # Enforce the active product boundary before the grader.  Apart from being
     # safer, this avoids spending a hidden model call on similarly named pages
     # from unrelated tools (the common case for «конфигурация» and «пример»).
-    if context_subject and scope == corpus_scope.DEFAULT_SCOPE:
+    if context_subject and scope == corpus_scope.DEFAULT_SCOPE and offer_kind != "compare":
         subject_fragments = [
             fragment
             for fragment in fragments
@@ -1932,6 +1985,14 @@ async def _build_auto(
                 )
             )
         ]
+        if not subject_fragments and explain_offer:
+            subject_fragments = [
+                fragment for fragment in fragments
+                if rag_pipeline.text_fully_names_context_subject(
+                    str(fragment.get("section_text") or fragment.get("text") or ""),
+                    context_subject,
+                )
+            ]
         if subject_fragments:
             fragments = subject_fragments
         elif requested_description_subject:
@@ -2346,7 +2407,10 @@ async def _build_auto(
 
     user_message, context_chars = _render_context_message(
         blocks,
-        answer_query,
+        (
+            f"{answer_query}\nОбъясни простыми словами."
+            if explain_offer and not wants_steps else answer_query
+        ),
         _answer_context_reminder(prompts),
         corpus,
     )
