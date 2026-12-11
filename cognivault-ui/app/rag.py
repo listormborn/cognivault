@@ -1509,6 +1509,16 @@ async def _build_auto(
     # If the assistant has just offered real catalogue directions, «какие ещё
     # есть?» asks for that collection, not for a product clarification.
     previous_assistant = _last_assistant_text(messages)
+    accepted_offer = rag_pipeline.accepted_artifact_offer(query, previous_assistant)
+    if accepted_offer and (len(accepted_offer) > 1 or not active_subject):
+        return RagContext(
+            intent=rag_pipeline.CONTEXT_CLARIFICATION_INTENT,
+            context_subject=active_subject or None,
+            answer_override=(
+                "Что показать: готовый пример или тетрадку?"
+                if active_subject else "По какому инструменту нужен материал?"
+            ),
+        )
     if (
         _GENERIC_COLLECTION_MORE.fullmatch(query.strip())
         and re.search(r"\b(?:направлени|раздел)\w*\b", previous_assistant, re.I)
@@ -1599,7 +1609,15 @@ async def _build_auto(
     analogy_query = rag_pipeline.analogous_feature_query(
         query, previous_user, explicit_subject
     )
-    if analogy_query:
+    if accepted_offer:
+        intent = "kb_question"
+        rq = f"Готовый пример для {active_subject}" if "пример" in accepted_offer else (
+            f"Где найти готовую тетрадку Jupyter для {active_subject}?"
+        )
+        scope = corpus_scope.DEFAULT_SCOPE
+        shape = rag_pipeline.DEFAULT_SHAPE
+        context_subject = active_subject
+    elif analogy_query:
         # The new container is explicit, while the feature comes only from the
         # immediately preceding existence question.  Treat the reconstructed
         # pair exactly like a self-contained question so old child context and
@@ -1729,7 +1747,7 @@ async def _build_auto(
         not asks_for_parameters and rag_pipeline.requests_example(rq)
     )
     raw_exact_example = rag_pipeline.requires_exact_example(requested_content)
-    exact_example = raw_exact_example or (
+    exact_example = "пример" in accepted_offer or raw_exact_example or (
         not asks_for_parameters and rag_pipeline.requires_exact_example(rq)
     )
     # A condense model must not silently drop the user's request for a ready
@@ -1743,6 +1761,8 @@ async def _build_auto(
     async def no_evidence_answer(
         available: list[dict[str, Any]] | None = None,
     ) -> str:
+        if "тетрадка" in accepted_offer:
+            return f"В базе знаний не нашлось готовой тетрадки по теме «{active_subject}»."
         if exact_example:
             return _NO_EXACT_EXAMPLE
         if example_request and context_subject:
@@ -2244,6 +2264,21 @@ async def _build_auto(
             answer_override=_NO_ANSWER,
             scope=scope,
             hidden_calls=hidden,
+        )
+
+    if "тетрадка" in accepted_offer:
+        for source in sources:
+            if str(source.get("path") or "").lower().endswith(".ipynb"):
+                cited = {**source, "n": 1}
+                return RagContext(
+                    intent=intent, context_subject=context_subject,
+                    standalone_question=rq, sources=[cited],
+                    answer_override="В базе знаний нашлась тетрадка. [Источник 1]",
+                    answer_override_keep_sources=True,
+                )
+        return RagContext(
+            intent=intent, context_subject=context_subject,
+            standalone_question=rq, answer_override=await no_evidence_answer(),
         )
 
     if exact_example:

@@ -3863,6 +3863,17 @@ def test_named_method_search_does_not_inherit_training_context(monkeypatch, meth
     assert ctx.context_subject is None
 
 
+@pytest.mark.parametrize(("reply", "offer", "expected"), [
+    ("Да, давай", "Описание. Могу показать готовый пример.", {"пример"}),
+    ("Да", "Хотите, покажу пример или тетрадку?", {"пример", "тетрадка"}),
+    ("Хорошо", "Могу найти тетрадку.", {"тетрадка"}),
+    ("Да", "Могу подробнее объяснить настройку.", set()),
+    ("Нет", "Могу показать пример.", set()),
+])
+def test_accepted_artifact_offer(reply, offer, expected):
+    assert rag_pipeline.accepted_artifact_offer(reply, offer) == expected
+
+
 def test_repeated_no_answer_gets_an_alternate_wording():
     first = asyncio.run(rag._no_answer_for("Где посмотреть статус?"))
     second = asyncio.run(

@@ -1174,6 +1174,27 @@ _AFFIRMATIVE_FOLLOWUP = re.compile(
     r"да[, ]+продолжай(?:те)?|да[, ]+давай(?:те)?)[?!.]*$",
     re.IGNORECASE,
 )
+_ARTIFACT_OFFER = re.compile(
+    r"(?:^|[.!?\n]\s*)(?:если хотите[, ]+|если нужно[, ]+)?"
+    r"(?:могу(?: также)?|хотите(?:, я)?[,]?|давайте)\s+"
+    r"(?:показать|покажу|привести|приведу|дать|найти|открыть|поделиться)\s+"
+    r"(?P<object>[^.!?\n]{1,140})[.!?]*\s*$", re.I
+)
+
+
+def accepted_artifact_offer(question: str, previous_answer: str) -> set[str]:
+    if not _AFFIRMATIVE_FOLLOWUP.fullmatch(" ".join(question.split())):
+        return set()
+    offer = _ARTIFACT_OFFER.search(previous_answer)
+    if not offer:
+        return set()
+    target = offer.group("object")
+    kinds = set()
+    if requests_example(target):
+        kinds.add("пример")
+    if re.search(r"\b(?:тетрад\w*|ноутбук\w*|notebook\w*)\b", target, re.I):
+        kinds.add("тетрадка")
+    return kinds
 _NEGATIVE_ANSWER_FEEDBACK = re.compile(
     r"^(?:нет[,.]?\s+)?(?:это\s+)?(?:"
     r"не\s+то|неверно|неправильно|ответ\s+не\s+по\s+теме|"

@@ -70,6 +70,40 @@ _SSE_HEADERS = {
     "Connection": "keep-alive",
 }
 
+_REPLY_POLICY = (
+    "Соблюдай спокойный профессиональный тон без мата, оскорблений и фамильярного "
+    "сленга, даже по просьбе пользователя. Не обещай показать пример, шаблон "
+    "или тетрадку в следующем сообщении. Если пользователь прямо попросил "
+    "материал, показывай только то, что подтверждено источниками."
+)
+_PROFANITY = re.compile(
+    r"(?<!\w)(?:бл[яе](?:д[ьи]\w*|ть|ха)?|"
+    r"(?:за|на|по|о|ни|до)?ху(?:й|я|е|ё|и|ю)\w*|"
+    r"(?:за|на|по|вы|про|пере|от|под|у|раз|с)?[её]б(?:ан|ат|ал|уч|ну|л[оя]|а[шщ])\w*|"
+    r"(?:за|от|на|рас|про)?пизд\w*|мудак\w*|долбо[её]б\w*)(?!\w)", re.I
+)
+
+
+async def _professional_stream(deltas):
+    """Check complete sentences before emitting generated prose."""
+    pending = ""
+
+    def checked(text: str) -> str:
+        if rag_pipeline.accepted_artifact_offer("да", text.strip()):
+            return ""
+        return _PROFANITY.sub("[…]", text)
+
+    async for delta in deltas:
+        pending += delta
+        segments = re.split(r"(?<=[.!?])(?=[ \t\r\n])|(?<=\n)", pending)
+        pending = segments.pop()
+        for segment in segments:
+            if text := checked(segment):
+                yield text
+    if pending:
+        if text := checked(pending):
+            yield text
+
 # `finish_reason` для ветки готового ответа (`RagContext.answer_override`):
 # грейдер не оставил ни одного пригодного фрагмента, GigaChat в этом ходе не
 # вызывался — значит подставить его `last_finish_reason` нечем, код наш.
@@ -811,6 +845,13 @@ async def chat(request: Request) -> Any:
 
                 # Урезаем ТОЛЬКО то, что уходит в модель: `outgoing`/`user_messages`
                 # (RAG-эвристика и persistence) остаются нетронутыми.
+                if send and send[0].get("role") == "system":
+                    send[0] = {
+                        **send[0],
+                        "content": f"{send[0].get('content') or ''}\n\n{_REPLY_POLICY}",
+                    }
+                else:
+                    send.insert(0, {"role": "system", "content": _REPLY_POLICY})
                 send, dropped = _fit_to_context(send, giga_dict)
                 if dropped:
                     log.info(
@@ -824,7 +865,7 @@ async def chat(request: Request) -> Any:
                     yield format_sse("token", {"text": answer_prefix})
 
                 stream_started = time.perf_counter()
-                async for delta in llm.stream_chat(send, gcfg):
+                async for delta in _professional_stream(llm.stream_chat(send, gcfg)):
                     if "first_token" not in stages:
                         stages["first_token"] = _elapsed_ms(stream_started)
                     model_text += delta
@@ -855,7 +896,7 @@ async def chat(request: Request) -> Any:
                         )
                         retry_started = time.perf_counter()
                         answer_cfg = retry_cfg
-                        async for delta in llm.stream_chat(send, retry_cfg):
+                        async for delta in _professional_stream(llm.stream_chat(send, retry_cfg)):
                             model_text += delta
                             full_text += delta
                             yield format_sse("token", {"text": delta})
